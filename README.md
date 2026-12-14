@@ -5,9 +5,8 @@ asks you to confirm them by email. Confirmed intervals become the ground truth
 used by the model and by anything downstream (analytics, fatigue models,
 calendar write-back).
 
-The previous calendar-only + InfluxDB implementation is kept in `legacy/` for
-reference. This version has no external database and no dashboard dependency:
-one SQLite file, one small logistic model, one HTTP page.
+This version has no external database and no dashboard dependency: one SQLite
+file, one small logistic model, one HTTP page.
 
 ## How it works
 
@@ -354,5 +353,4 @@ src/
   mail.ts       SMTP transport (stdout fallback)
   server.ts     dashboard + decision endpoints
 test/           node:test suites for detection, ingestion and the model
-legacy/         previous InfluxDB/Grafana implementation
 ```
