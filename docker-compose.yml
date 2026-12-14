@@ -2,54 +2,29 @@ services:
   sleep-monitor:
     build: .
     init: true
+    restart: unless-stopped
     env_file:
       - .env
-    expose:
-      - 3000
-    ports:
-      - 3001:3000
-
-  influxdb:
-    image: influxdb:2.7-alpine
-    profiles: [dev]
-    ports:
-      - "8086:8086"
-    environment:
-      DOCKER_INFLUXDB_INIT_MODE: setup
-      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_ADMIN_USER:-admin}
-      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUXDB_ADMIN_PASSWORD:-sleep-monitor-dev}
-      DOCKER_INFLUXDB_INIT_ORG: ${INFLUXDB_ORG:-sleep-monitor}
-      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUXDB_BUCKET:-sleep}
-      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_TOKEN:-sleep-monitor-development-token-change-me}
-    volumes:
-      - influxdb-data:/var/lib/influxdb2
-    healthcheck:
-      test: [CMD, influx, ping]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
-  grafana:
-    image: grafana/grafana:12.1.1
-    profiles: [dev]
-    depends_on:
-      influxdb:
-        condition: service_healthy
     ports:
       - "3000:3000"
-    environment:
-      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
-      GF_USERS_ALLOW_SIGN_UP: "false"
-      INFLUXDB_URL: http://influxdb:8086
-      INFLUXDB_ORG: ${INFLUXDB_ORG:-sleep-monitor}
-      INFLUXDB_BUCKET: ${INFLUXDB_BUCKET:-sleep}
-      INFLUXDB_TOKEN: ${INFLUXDB_TOKEN:-sleep-monitor-development-token-change-me}
     volumes:
-      - grafana-data:/var/lib/grafana
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - sleep-data:/data
+      # ActivityWatch sources (aw-sync output and/or aw-server db), read-only
+      - ${AW_SYNC_HOST_DIR:-./aw-sync}:/aw:ro
+      - ${AW_SERVER_HOST_DIR:-./aw-server}:/aw-server:ro
+      # Directory holding home-assistant_v2.db, read-only
+      - ${HA_RECORDER_HOST_DIR:-./ha}:/ha:ro
+    environment:
+      DATA_DIR: /data
+      AW_SYNC_DIRS: /aw
+      AW_SERVER_DBS: /aw-server
+      HA_RECORDER_DB: ${HA_RECORDER_DB:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/state').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
 
 volumes:
-  influxdb-data:
-  grafana-data:
+  sleep-data:

@@ -1,4 +1,8 @@
 node_modules/
 dist/
+data/
 .env
+aw-sync/
+aw-server/
+scripts/output/
 aw-buckets-export.json

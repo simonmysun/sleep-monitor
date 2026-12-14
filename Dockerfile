@@ -2,19 +2,18 @@ FROM node:24.22.1-alpine
 
 WORKDIR /app
 
-COPY . /app/
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
-RUN npm install
+COPY tsconfig.json ./
+COPY src ./src
 
-RUN npm run build
-ENV PORT='3000'
-ENV HOST='::'
-ENV ICAL=''
-ENV EVENT_NAME=''
-ENV CACHE_EXPIRATION='300'
+ENV DATA_DIR=/data
+ENV PORT=3000
+ENV HOST=0.0.0.0
 
+VOLUME ["/data"]
 EXPOSE 3000
 
-ENTRYPOINT [ "node" ]
-
-CMD [ "/app/dist/main.cjs" ]
+ENTRYPOINT ["node", "src/cli.ts"]
+CMD ["serve"]

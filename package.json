@@ -1,19 +1,30 @@
 {
   "name": "sleep-monitor",
-  "main": "index.js",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Sleep detection from ActivityWatch signals, with email confirmation",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
-    "build": "node esbuild.config.js",
-    "dev": "node esbuild.config.js --watch",
-    "import": "node scripts/import-data.mjs",
-    "test": "node --test"
+    "ingest": "node --env-file-if-exists=.env src/cli.ts ingest",
+    "train": "node --env-file-if-exists=.env src/cli.ts train",
+    "detect": "node --env-file-if-exists=.env src/cli.ts detect",
+    "detect:dry": "node --env-file-if-exists=.env src/cli.ts detect --dry-run",
+    "serve": "node --env-file-if-exists=.env src/cli.ts serve",
+    "typecheck": "tsc --noEmit",
+    "test": "node --env-file-if-exists=.env --test 'test/**/*.test.ts'",
+    "tick": "node --env-file-if-exists=.env src/cli.ts tick"
   },
   "dependencies": {
-    "@types/ical": "^0.8.3",
-    "ical": "^0.8.0"
+    "ical": "^0.8.0",
+    "nodemailer": "^7.0.2"
   },
   "devDependencies": {
-    "@types/node": "^25.3.0",
-    "esbuild": "^0.27.2"
-  },
-  "type": "module"
+    "@types/ical": "^0.8.3",
+    "@types/node": "^24.9.2",
+    "@types/nodemailer": "^7.0.2",
+    "typescript": "^5.9.3"
+  }
 }

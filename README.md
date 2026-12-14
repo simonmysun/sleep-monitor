@@ -1,204 +1,358 @@
-# Sleep Monitor
+# sleep-monitor
 
-A polyphasic sleep fatigue prediction system. It ingests sleep events from an iCal feed, quantifies acute and chronic fatigue via a homeostatic pressure model, and forecasts when the next involuntary "crash" (forced sleep) is likely to occur.
+Detects sleep intervals from ActivityWatch signals on every device you own and
+asks you to confirm them by email. Confirmed intervals become the ground truth
+used by the model and by anything downstream (analytics, fatigue models,
+calendar write-back).
 
-Designed for non-24-hour or polyphasic sleepers whose circadian rhythm is absent or unreliable — the model is entirely **Process S** (homeostatic) with no circadian component.
+The previous calendar-only + InfluxDB implementation is kept in `legacy/` for
+reference. This version has no external database and no dashboard dependency:
+one SQLite file, one small logistic model, one HTTP page.
 
-## Mathematical Model
-
-The system tracks two coupled fatigue indices and combines them into a single crash predictor.
-
-### 1. Acute Fatigue — $A(t)$
-
-Short-term fatigue reflecting the past few hours of wakefulness and recovery.
-
-The time axis is divided into contiguous segments, each labelled **wake** or **sleep**. For each segment $[t_s, t_e]$, its contribution to $A$ at the current time $t$ is computed via exponential-decay integral:
-
-$$\Delta A = \frac{V}{\lambda_A} \left( e^{-\lambda_A (t - t_e)} - e^{-\lambda_A (t - t_s)} \right)$$
-
-where:
-
-| Symbol | Meaning | Default |
-|---|---|---|
-| $V = k_{\text{up}}$ | fatigue growth rate (wake segment) | `1.0` |
-| $V = -k_{\text{down}}$ | recovery rate (sleep segment) | `2.0` |
-| $\lambda_A$ | decay rate (h⁻¹); controls memory span | `0.3` (~2.3 h half-life) |
-
-$A(t)$ is the sum of contributions from all segments within a 72-hour lookback window.
-
-### 2. Chronic Fatigue — $B(t)$
-
-Long-term sleep debt. $B$ is the **second-order integral**: $A$ drives its rate of change.
-
-$$\frac{dB}{dt} = \eta \left( A(t) + c \right) - \lambda_B \, B$$
-
-This ODE is solved numerically (exact exponential step, 30-min resolution) over a 14-day lookback with warm-up:
-
-$$B(t + \Delta t) = B(t) \cdot e^{-\lambda_B \Delta t} + \frac{\eta (A(t) + c)}{\lambda_B} \left(1 - e^{-\lambda_B \Delta t}\right)$$
-
-| Symbol | Meaning | Default |
-|---|---|---|
-| $\eta$ | coupling coefficient (A → B) | `0.02` |
-| $c$ | baseline offset | `0.0` |
-| $\lambda_B$ | chronic decay rate (h⁻¹) | `0.04` (~17 h half-life) |
-
-Because $B$ integrates $A$ over time, it **lags** behind $A$ — even after a nap brings $A$ down, $B$ remains elevated, capturing the "still tired despite sleeping" phenomenon of accumulated sleep debt.
-
-### 3. Total Fatigue — $F(t)$
-
-$$F(t) = A(t) + w \cdot B(t)$$
-
-| Symbol | Meaning | Default |
-|---|---|---|
-| $w$ | chronic fatigue weight | `0.8` |
-| threshold | crash threshold for $F$ | `3.5` |
-
-When $F(t) \geq \text{threshold}$, the system flags a **high crash-risk zone**.
-
-### Zone classification
-
-| Zone | Condition | Meaning |
-|---|---|---|
-| 🟢 Safe | $F < 0.7 \times \text{threshold}$ | Low fatigue |
-| 🟡 Warning | $0.7 \times \text{threshold} \leq F < \text{threshold}$ | Fatigue building, nap recommended |
-| 🔴 Danger | $F \geq \text{threshold}$ | Imminent crash |
-
-## Architecture
+## How it works
 
 ```
-Browser ──fetch──▶ GET /           → static index.html
-                   GET /api/data   → JSON { prediction, oldPrediction }
-                                        ▲
-                                        │
-                   iCal feed ──parse──▶ Predictor.predict()
+ phone (aw-android + aw-sync) ──Syncthing──┐
+ desktop (aw-server) ──rsync/cron──────────┼─▶ ActivityWatch sources
+ calendar (ICS `Slept` events) ────────────┘        │
+                                                   ▼
+                                        ingest → SQLite (data/sleep.db)
+                                                   │
+        ┌──────────────────────────────────────────┼───────────────────────────┐
+        ▼                                          ▼                           ▼
+ candidate gaps                     logistic model (src/model/weights.json)  labels
+ (silence across all devices)       P(sleep | duration, hour, app, ...)      (calendar/confirmed)
+        │                                          │
+        └───────────────► pending sleep records ◀──┘
+                                   │
+                    ┌──────────────┴───────────────┐
+                    ▼                              ▼
+             email (confirm / ignore)      dashboard (http://host:3000)
 ```
 
-- **Backend**: Node.js HTTP server (no framework). Fetches an iCal feed, parses sleep events, runs the model, returns JSON. Results cached per `CACHE_EXPIRATION`.
-- **Frontend**: Static HTML with Chart.js. Fetches `/api/data` on load and renders:
-  - Status cards (A, B, F, crash ETA)
-  - 7-day history chart with sleep event overlays and peak annotations
-  - 24-hour forecast chart with zone colouring and crash point marker
+1. **ingest** reads three source kinds into one `event` table: aw-sync SQLite
+   databases (phone), aw-server SQLite databases (desktop) and old monthly
+   ActivityWatch JSON exports (history for the model). Calendar `Slept` events
+   become confirmed `sleep` rows.
+2. **detect** merges all device activity into intervals; pauses shorter than
+   `DETECT_MERGE_GAP_SEC` (default 30 min) do not split a block. Every gap of at
+   least `DETECT_MIN_GAP_MIN` minutes (default 45, and always larger than the
+   merge gap) is a candidate. Each candidate is one sleep segment: a short wake
+   splits two records instead of being merged.
+3. Candidates are scored by a logistic regression whose weights were fitted on
+   your own confirmed history (`npm run train`).
+4. A candidate becomes a `pending` sleep record. Long, confident candidates are
+   emailed immediately; everything else waits on the dashboard.
+5. Confirming sets the record to `confirmed` (and it feeds future training).
+   Ignoring sets `ignored`, which teaches the model a genuine negative.
+
+## Model
+
+Three feature families:
+
+- **numeric** (`src/detect.ts` → `BASE_FEATURE_CANDIDATES`): gap duration,
+  local-hour sin/cos, last activity came from the phone, next activity came from
+  the phone, sleep in the previous 24 h, how long the preceding activity stretch
+  was.
+- **last app, as a name**: the app that was in the foreground when the gap
+  started is one-hot encoded over a vocabulary learned from your own candidates
+  (`TRAIN_VOCABULARY_SIZE`, default 20 apps, `__other__` for the rest). There is
+  no hard-coded "is this a media app" rule any more, so new habits such as a
+  different player or a new messenger are learned as they appear.
+- **fatigue** (`fatigueAcute`, `fatigueChronic`): the two-compartment fatigue model
+  that the previous version of this project displayed (acute fatigue as a 72 h
+  exponential integral, chronic fatigue as a 14-day ODE, constants unchanged),
+  evaluated at the moment each gap starts. Set `FEATURES_FATIGUE=false` to drop
+  both; measured on this history they add ~0.002 AUC, because `prevSleep24h` and
+  `activeBeforeHours` already carry most of the same information.
+- **Home Assistant sleep confidence** (`confMean`, `confMax`, `hasConf`): mean and
+  peak of the phone's sleep-confidence sensor inside the gap, normalised to 0–1.
+  Fine-grained samples are preferred; older gaps fall back to hourly long-term
+  statistics, so the feature reaches back about a year.
+
+A gap is only a candidate if **no device was active inside it**. Desktop activity
+(window, editor, browser tab, or `not-afk` input) therefore acts as a hard veto:
+idle does not prove sleep, but any input at all proves you were awake. The veto
+is applied explicitly (`activityWithin`) and counted in `detect` output as
+`vetoed`, so a merge-tolerance accident can never turn active desktop time into a
+sleep candidate.
+
+Training uses confirmed records as positives, `ignored` records as negatives, and
+drops candidates on days without any recorded sleep. The training range stops at
+the **last recorded `Slept`/confirmed event**, so a period where you stopped
+recording is not mistaken for "awake all the time". Override with `TRAIN_UNTIL`
+or narrow it with `TRAIN_SINCE` / `TRAIN_WINDOW_DAYS`.
+
+Sleep confidence only enters the model once it is useful: the features are
+dropped unless at least `CONFIDENCE_MIN_SAMPLES` labelled candidates (default 60)
+actually have confidence coverage. That is a guard against a cold start, because
+Home Assistant's recorder keeps ~10 days and newer data has no labels yet. Each
+`npm run train` prints the coverage counter
+(`sleep confidence 12/3594 labeled candidates have coverage -> disabled`), so you
+can see when it flips to `enabled`. Until then the confidence numbers are still
+shown on the dashboard and in mail, so you can judge them yourself.
+ Two things make it follow
+your current life instead of your 2024 life:
+
+- **recency weighting**: each sample is weighted `0.5 ^ (age / TRAIN_HALF_LIFE_DAYS)`,
+  default half-life 365 days. Recent nights dominate the fit; the model drifts
+  with changes in habit at each `npm run train`.
+- **rolling window**: set `TRAIN_WINDOW_DAYS` to hard-limit history (0 = all).
+
+Metrics are reported on a 70/30 time split (older → newer), so the holdout is
+the most recent third of your data:
+
+| candidates | positives | holdout AUC | top-20 % precision / recall | top-30 % |
+|---|---|---|---|---|
+| 3 769 | 1 078 | 0.94 | 0.91 / 0.57 | 0.85 / 0.80 |
+
+### Operating points
+
+Thresholds are chosen per tier by **precision target**, not by a share of
+candidates, because the number of sleep episodes per day is a property of the
+sleeper, not of the data volume:
+
+- `ask`: lowest score on holdout candidates ≥ 2 h with precision ≥ `ASK_PRECISION` (0.93)
+- `digest`: lowest score on holdout candidates ≥ 1 h with precision ≥ `DIGEST_PRECISION` (0.85)
+- `insert`: lowest score on all holdout candidates with precision ≥ `INSERT_PRECISION` (0.7)
+
+The resulting scores and their measured flag rates are stored in the model
+(`metrics.operating`, `metrics.cuts`, `metrics.volume`), so `detect` and `notify`
+follow the current model without any hard-coded probability. `DETECT_*_SCORE`
+still overrides them if you want fixed values.
+
+On this history the cuts produce, over the last 30 days of data:
+
+| tier | precision | recall | episodes/day |
+|---|---|---|---|
+| ask (≥ 2 h) | 0.93 | 0.91 | 1.2 |
+| digest (≥ 1 h) | 0.85 | 0.84 | 1.5 |
+| insert (all) | 0.70 | 0.86 | 2.2 |
+
+That is one email per ending episode — roughly 1–4 per day for a polyphasic
+sleeper, which is the expected volume rather than a cap.
+
+Long gaps are the easy part and score near 1.0; the residual errors are mostly
+daytime gaps that look identical to ordinary inactivity, which is why sub-hour
+naps stay on the dashboard instead of becoming mail.
 
 ## Setup
 
-### Prerequisites
-
-- Node.js ≥ 18
-- An iCal/ICS URL containing sleep events (e.g. from a calendar app)
-
-### Environment variables
-
-| Variable | Description | Default |
-|---|---|---|
-| `PORT` | Server port | `3000` |
-| `HOST` | Bind address | `localhost` |
-| `ICAL_URL` | URL to the iCal feed | *(required)* |
-| `EVENT_NAME` | Calendar event summary to match | `Slept` |
-| `CACHE_EXPIRATION` | Cache TTL in seconds | `300` |
-| `LAMBDA_A` | Acute decay rate | `0.3` |
-| `LAMBDA_B` | Chronic decay rate | `0.04` |
-| `K_UP` | Wake fatigue growth | `1.0` |
-| `K_DOWN` | Sleep recovery rate | `2.0` |
-| `ETA` | A → B coupling | `0.1` |
-| `C_OFFSET` | Baseline offset in B equation | `0.0` |
-| `WEIGHT_B` | Chronic weight in F | `0.3` |
-| `THRESHOLD` | Crash threshold | `3.5` |
-
-### Run locally
+Requires Node ≥ 24 (uses the built-in `node:sqlite` and native TypeScript).
 
 ```bash
-cp .env.example .env   # fill in ICAL_URL
 npm install
-npm run dev             # build + watch + auto-restart
+cp .env.example .env   # fill in sources, calendar URL, SMTP
+npm run ingest         # first import (add AW_EXPORT_DIRS for backfill)
+npm run train          # fit src/model/weights.json
+npm run detect:dry     # inspect candidates without writing
+npm run tick           # ingest + detect + notify (what cron runs)
+npm run serve          # dashboard on http://localhost:3000
 ```
 
-### Docker
+## Configuration
 
-```bash
-docker compose up --build
+| Variable | Meaning | Default |
+|---|---|---|
+| `DATA_DIR` | base directory for state | `data` |
+| `DB_PATH` | SQLite file | `<DATA_DIR>/sleep.db` |
+| `TIME_ZONE` | IANA zone used for local-hour features and formatting | `UTC` |
+| `LOCALE` | locale for dates in mail/dashboard | `en-GB` |
+| `AW_SYNC_DIRS` | directories containing aw-sync `*/<uuid>/test.db` | – |
+| `AW_SERVER_DBS` | aw-server SQLite files or directories | – |
+| `AW_EXPORT_DIRS` | ActivityWatch JSON export files/directories (backfill) | – |
+| `ICS_SOURCES` | comma-separated ICS files or URLs | – |
+| `HA_URL` / `HA_TOKEN` | Home Assistant base URL and long-lived token | – |
+| `HA_CONFIDENCE_ENTITIES` | comma-separated `sensor.*_sleep_confidence` entities | – |
+| `HA_RECORDER_DB` | read `home-assistant_v2.db` directly instead of the REST API | – |
+| `HA_LOOKBACK_DAYS` | history window fetched per tick | `14` |
+| `CONFIDENCE_MIN_SAMPLES` | labelled candidates with confidence needed before the feature joins the model | `60` |
+| `CONFIDENCE_MIN_COVERAGE_MIN` | confidence coverage required inside a gap | `30` |
+| `HA_USE_STATISTICS` / `HA_STATISTICS_LOOKBACK_DAYS` | also read hourly long-term statistics from the recorder | `true` / `400` |
+| `CONFIDENCE_STEP_SECONDS` | assumed spacing of fine samples when measuring coverage | `300` |
+| `SCHEDULE_TICK_MINUTES` | in-process ingest+detect+mail interval (0 disables) | `30` |
+| `SCHEDULE_TRAIN_HOURS` | in-process retrain interval (0 disables) | `168` |
+| `SLEEP_TITLE_PATTERN` | regex for calendar sleep events | `^(slept\|sleep\|nap\|睡)` |
+| `SLEEP_MIN_YEAR` | ignore calendar events older than this year | `2000` |
+| `DETECT_MAX_EPISODE_HOURS` | longer silence is treated as missing data, not sleep | `16` |
+| `FEATURES_FATIGUE` | include the two fatigue estimates as features | `true` |
+| `DETECT_MIN_GAP_MIN` | minimum silence to become a candidate (must exceed the merge gap) | `45` |
+| `DETECT_LOOKBACK_DAYS` | detection window | `21` |
+| `ASK_PRECISION` / `DIGEST_PRECISION` / `INSERT_PRECISION` | precision targets for the three tiers | `0.93` / `0.85` / `0.7` |
+| `DETECT_INSERT_SCORE` | fixed score override for storing a candidate | `0` = model |
+| `DETECT_ASK_SCORE` / `DETECT_ASK_MIN_HOURS` | immediate email tier | `0` = model / `2` |
+| `DETECT_DIGEST_SCORE` / `DETECT_DIGEST_MIN_HOURS` | digest tier | `0` = model / `1` |
+| `DETECT_NAP_SCORE` / `DETECT_NAP_MIN_MIN` | dashboard-only nap tier | `0` = model / `20` |
+| `TRAIN_HALF_LIFE_DAYS` | recency weighting half-life, 0 disables | `365` |
+| `TRAIN_WINDOW_DAYS` | rolling training window, 0 = all history | `0` |
+| `TRAIN_VOCABULARY_SIZE` / `TRAIN_VOCABULARY_MIN_COUNT` | app-name vocabulary | `20` / `5` |
+| `TRAIN_SINCE` / `TRAIN_UNTIL` | override the training window (ISO dates) | event coverage / last label |
+| `BASE_URL` | public URL used in email links | `http://localhost:3000` |
+| `SECRET` | HMAC key for confirm/ignore links | – |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE` | SMTP endpoint | – |
+| `SMTP_USER`, `SMTP_PASS` | SMTP credentials | – |
+| `MAIL_FROM`, `MAIL_TO` | envelope addresses (comma-separated `MAIL_TO`) | – |
+
+With no SMTP configured, mail is printed to stdout — useful for testing.
+
+## Scheduling
+
+`serve` schedules itself: a tick (ingest → detect → mail) every
+`SCHEDULE_TICK_MINUTES` and a retrain every `SCHEDULE_TRAIN_HOURS`. Nothing else
+is needed in a container deployment.
+
+`tick` is idempotent: ingestion uses watermarks and `INSERT OR IGNORE`, detection
+skips candidates that overlap an existing record, and each candidate is emailed
+at most once. For a bare-metal install you can instead run `npm run tick` from
+cron; set both schedule values to 0 so `serve` stays passive.
+
+## Deployment
+
+The service belongs next to Home Assistant because that is the only local data
+source; ActivityWatch data is mirrored in by `rsync`. On the host that already
+runs the `utils` stack:
+
+```yaml
+services:
+  sleep-monitor:
+    build: https://github.com/simonmysun/sleep-monitor.git
+    container_name: utils_sleep-monitor
+    init: true
+    restart: always
+    env_file: ./secrets/sleep-monitor.env
+    volumes:
+      - /var/storage/services/sleep-monitor/data:/data
+      - /var/storage/services/sleep-monitor/aw:/aw:ro
+      - /var/storage/services/home-iot/home-assistant/home-assistant_v2.db:/ha/home-assistant_v2.db:ro
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.utils_sleep-monitor.entrypoints=web,web-secure
+      - traefik.http.routers.utils_sleep-monitor.rule=Host(`utils-sleep-monitor.makelove.expert`)
+      - traefik.http.services.utils_sleep-monitor.loadbalancer.server.port=3000
+      - traefik.docker.network=utils_default
+    networks: [default]
 ```
 
-## InfluxDB and Grafana
+with `.env`:
 
-The repository includes a development data stack and an importer for calendar
-and ActivityWatch data. Credentials are read from `.env`; real
-tokens must not be committed.
-
-### Start the development stack
-
-Copy the data-related settings from `.env.example` into `.env`, choose a long
-`INFLUXDB_TOKEN`, then start the `dev` profile:
-
-```bash
-docker compose --profile dev up -d influxdb grafana
+```
+DATA_DIR=/data
+TIME_ZONE=Europe/Berlin
+AW_SYNC_DIRS=/aw
+HA_RECORDER_DB=/ha/home-assistant_v2.db
+HA_CONFIDENCE_ENTITIES=sensor.<phone>_sleep_confidence
+ICS_SOURCES=https://.../basic.ics
+BASE_URL=https://utils-sleep-monitor.makelove.expert
+SECRET=<openssl rand -hex 32>
+SMTP_HOST=smtp-relay_postfix
+SMTP_PORT=25
+MAIL_FROM=sleep@...
+MAIL_TO=...
 ```
 
-- InfluxDB: <http://localhost:8086>
-- Grafana: <http://localhost:3000>
-- Provisioned dashboard: **Sleep Monitor / Sleep and Activity Overview**
+ActivityWatch is mirrored from the host that receives Syncthing, so the
+container only sees a local directory:
 
-InfluxDB initialization settings only apply to a new `influxdb-data` volume.
-The token in `.env` must continue to match the initialized token unless the dev
-volume is deliberately recreated.
+```ini
+# /etc/systemd/system/sleep-monitor-aw.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rsync -az --delete-after \
+  mys-nuernberg-1-daz:/var/storage/services/backup/syncthing/ActivityWatch/ \
+  /var/storage/services/sleep-monitor/aw/
+```
 
-### Configure data sources
+```ini
+# /etc/systemd/system/sleep-monitor-aw.timer
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+```
 
-The importer loads `.env` automatically. Important settings are:
+Steps:
 
-| Variable | Purpose |
+1. `docker compose build sleep-monitor`
+2. Seed history once (optional but recommended, otherwise the model starts from
+   whatever has accumulated): copy a `sleep.db` into
+   `/var/storage/services/sleep-monitor/data/`.
+3. `docker compose up -d sleep-monitor`
+4. Check `docker exec utils_sleep-monitor node src/cli.ts detect --dry-run`
+   prints plausible candidates, then open the dashboard and confirm one record.
+5. Add `/var/storage/services/sleep-monitor/data` to the restic backup set.
+
+## Syncing ActivityWatch data
+
+The phone's ActivityWatch data lives in the app's private storage, so the only
+usable path is `aw-sync` → shared folder → Syncthing → this host. Desktop data
+can be copied with `rsync`/`cron`. Point `AW_SYNC_DIRS` at the Syncthing target
+and `AW_SERVER_DBS` at the local `peewee-sqlite.v2.db`.
+
+`scripts/pull-aw.sh` mirrors the Syncthing folder from the sync host into
+`~/aw-mirror/ActivityWatch` (override with `REMOTE`, `SRC`, `DEST`), so `tick`
+never touches the network share directly.
+
+aw-sync databases may be named either `test.db` or `sync.db`; every `*.db` under
+`AW_SYNC_DIRS` is read, and desktop dbs synced that way deduplicate against the
+local aw-server database.
+
+Older monthly JSON exports are read through `AW_EXPORT_DIRS`; they are the
+cheapest way to give the model a long history. Each file is imported once and
+tracked by size+mtime.
+
+## Home Assistant sleep confidence
+
+Two interchangeable sources, both optional:
+
+- `HA_RECORDER_DB`: mount `home-assistant_v2.db` read-only. Reads raw states and,
+  with `HA_USE_STATISTICS`, the hourly long-term statistics.
+- `HA_URL` + `HA_TOKEN`: `/api/history/period` per entity in
+  `HA_CONFIDENCE_ENTITIES` (long-lived token required).
+
+Coverage per source:
+
+| source | event type | resolution | history |
+|---|---|---|---|
+| recorder raw states | `sleep_confidence` | seconds | recorder retention (~10 days) |
+| recorder `statistics` | `sleep_confidence_hourly` | hourly mean | months to a year |
+| REST history | `sleep_confidence` | seconds | recorder retention |
+
+A gap is scored with fine samples when they cover at least
+`CONFIDENCE_MIN_COVERAGE_MIN` minutes of it, otherwise with hourly statistics. On
+this history the hourly statistics alone give 2 089 of 3 594 labelled candidates
+coverage, which is what turns the feature on.
+
+Confidence is stored as its own event type and is never mixed into activity
+intervals. Nothing here needs Prometheus: it was only used once, offline, to look
+at the raw sensor before the recorder path existed.
+
+## HTTP endpoints
+
+| Route | Purpose |
 |---|---|
-| `INFLUXDB_VERSION` | `2` for the local dev stack; `1` for an InfluxDB 1.x server |
-| `INFLUXDB_URL` | InfluxDB base URL |
-| `INFLUXDB_ORG`, `INFLUXDB_BUCKET`, `INFLUXDB_TOKEN` | InfluxDB 2.x destination and token |
-| `INFLUXDB_DATABASE`, `INFLUXDB_USERNAME`, `INFLUXDB_PASSWORD` | InfluxDB 1.x destination and credentials |
-| `IMPORT_START`, `IMPORT_END` | Shared import range; defaults to all history through now |
-| `ICS_SOURCES` | Comma-separated ICS file paths or HTTP(S) URLs |
-| `ICS_TITLE_PATTERN` | Optional case-insensitive event-title regular expression |
-| `AW_EXPORT_PATH` | ActivityWatch export JSON file or directory; directories are read recursively in filename order |
-| `AW_SMOOTH` | Set to `false` for exports already deduplicated and merged by `merge-exports.mjs` |
-| `AW_MERGE_GAP_SECONDS` | Merge gap for adjacent identical activity, default `5` seconds |
-| `AW_MIN_DURATION_SECONDS` | Discard shorter non-instant activity fragments, default `0.5` seconds |
+| `GET /` | dashboard: pending and recorded sleep |
+| `GET /api/state` | JSON dump of the `sleep` table |
+| `GET /decision/:id/confirm?sig=` | confirm a pending record (HMAC, from email) |
+| `GET /decision/:id/ignore?sig=` | mark as not sleep |
+| `GET /record/:id.ics` | download a confirmed record as an `.ics` event |
 
-The production Home Assistant streams state changes directly to its dedicated
-InfluxDB database. Historical backfills are operational tasks and are not part
-of this importer.
+Links are signed with `SECRET`, so they work without a login but cannot be
+forged. Rotating `SECRET` invalidates old emails.
 
-### Import data
+## Layout
 
-```bash
-# One-command import for every configured source. Unconfigured sources are skipped.
-npm run import
-
-# Or import one source and fail if its settings are incomplete.
-npm run import -- ics
-npm run import -- activitywatch
 ```
-
-Measurements written to the configured bucket:
-
-| Measurement | Contents |
-|---|---|
-| `calendar_event` | Title, start/end, duration, location, and UID |
-| `activity_event` | Smoothed activity intervals, app/domain, duration, and original data JSON |
-
-Imports are idempotent because each point uses stable source tags and its
-original timestamp. ActivityWatch imports additionally remove exact duplicate
-events, retain unlocks as instantaneous events, discard tiny non-instant
-fragments, and merge adjacent identical activities. Since ActivityWatch exports
-cannot be range-limited, the importer applies `IMPORT_START` and `IMPORT_END`
-while reading the export.
-
-The dashboard's **Sleep title regex** defaults to English sleep/nap titles. Edit
-it in Grafana if calendar events use another naming convention. If
-`INFLUXDB_BUCKET` is not `sleep`, update the hidden dashboard constant after
-opening dashboard settings > Variables.
-
-## Tuning guide
-
-1. **Start with $A$ only** (`WEIGHT_B=0`). Adjust `K_UP`, `K_DOWN`, and `LAMBDA_A` until the $A$ peaks in the history chart align with your actual sleep-onset times.
-2. **Enable $B$** (set `WEIGHT_B=0.3`). Raise `ETA` if multi-day sleep debt isn't captured; lower `LAMBDA_B` for longer memory.
-3. **Set threshold** to the $F$ value at which you historically fall asleep involuntarily.
-
-## License
-
-MIT
+src/
+  cli.ts        command entry point
+  config.ts     environment configuration
+  db.ts         schema and queries (node:sqlite)
+  ingest.ts     aw-sync / aw-server / JSON exports / ICS
+  detect.ts     interval building, candidates, features
+  pipeline.ts   scoring and detection runs
+  model.ts      logistic regression + evaluation
+  train.ts      dataset construction and fitting
+  notify.ts     email planning and rendering
+  mail.ts       SMTP transport (stdout fallback)
+  server.ts     dashboard + decision endpoints
+test/           node:test suites for detection, ingestion and the model
+legacy/         previous InfluxDB/Grafana implementation
+```
