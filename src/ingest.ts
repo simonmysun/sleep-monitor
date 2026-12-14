@@ -106,6 +106,9 @@ function openSource(file: string): DatabaseSync {
   const open = (target: string) => {
     const db = new DatabaseSync(target, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 8000;");
+    // A WAL database on a read-only mount cannot create its -shm file, and the
+    // failure only surfaces on the first statement, not on open().
+    db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
     return db;
   };
   try {
