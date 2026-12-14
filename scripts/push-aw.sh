@@ -13,7 +13,7 @@ APP_DIR="${APP_DIR:-/home/mysun/aw-mirror}"
 STAGE="${STAGE:-$HOME/.cache/sleep-monitor/aw}"
 
 STORAGE_SRC="/var/storage/services/backup/syncthing/ActivityWatch/"
-PHONE_SRC="/var/lib/containers/volumes/b66da4180dbd2f68ebc408a002d3cc906674010f108593e8099309ca2fa34bbc/_data/ActivityWatch/pofo_f8_ultra/"
+PHONE_SRC="/var/lib/containers/volumes/b66da4180dbd2f68ebc408a002d3cc906674010f108593e8099309ca2fa34bbc/_data/ActivityWatch/poco_f8_ultra/"
 
 mkdir -p "$STAGE/storage" "$STAGE/phone"
 
