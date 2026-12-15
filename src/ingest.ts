@@ -64,7 +64,7 @@ interface ExtractedFields {
 
 function extractFields(type: string, data: Record<string, unknown>): ExtractedFields {
   const asString = (value: unknown): string | null =>
-    typeof value === "string" && value !== "" ? value : null;
+    typeof value === "string" ? value : null;
   const asFlag = (value: unknown): number | null => {
     if (typeof value === "boolean") return value ? 1 : 0;
     if (typeof value === "number" && Number.isFinite(value)) return value ? 1 : 0;
