@@ -1,5 +1,7 @@
 import { config } from "./config.ts";
-import { openDb, prunePending } from "./db.ts";
+import fs from "node:fs";
+import { deleteMeta, openDb, prunePending } from "./db.ts";
+import { exportActivityWatch } from "./export.ts";
 import { ingestAll } from "./ingest.ts";
 import { loadModel, thresholdsFor } from "./model.ts";
 import { notify } from "./notify.ts";
@@ -7,9 +9,16 @@ import { runDetect } from "./pipeline.ts";
 import { startScheduler } from "./schedule.ts";
 import { startServer } from "./server.ts";
 import { train } from "./train.ts";
+import { parseLocalDate } from "./util.ts";
 
 const command = process.argv[2] ?? "help";
-const flags = new Set(process.argv.slice(3).filter((arg) => arg.startsWith("--")));
+const args = process.argv.slice(3);
+const flags = new Set(args.filter((arg) => arg.startsWith("--") && !arg.includes("=")));
+function option(name: string): string | undefined {
+  const prefix = `--${name}=`;
+  const found = args.find((arg) => arg.startsWith(prefix));
+  return found?.slice(prefix.length);
+}
 
 async function main(): Promise<void> {
   if (command === "ingest") {
@@ -65,13 +74,47 @@ async function main(): Promise<void> {
     });
     return;
   }
+  if (command === "reingest") {
+    const db = openDb(config.dbPath);
+    db.exec("DELETE FROM event; DELETE FROM bucket;");
+    deleteMeta(db, "awsync:%");
+    deleteMeta(db, "awserver:%");
+    deleteMeta(db, "export:%");
+    const result = await ingestAll(db);
+    db.close();
+    console.log("reingested", result);
+    return;
+  }
+  if (command === "export") {
+    const db = openDb(config.dbPath);
+    const since = option("since");
+    const until = option("until");
+    const exported = exportActivityWatch(db, {
+      sinceMs: since ? parseLocalDate(since, config.timeZone) : undefined,
+      untilMs: until ? parseLocalDate(until, config.timeZone) : undefined,
+      includeDerived: flags.has("--include-derived"),
+    });
+    const text = JSON.stringify(exported);
+    const out = option("out");
+    if (out) {
+      fs.writeFileSync(out, `${text}\n`);
+      console.log(`exported ${Object.keys(exported.buckets).length} buckets to ${out}`);
+    } else {
+      process.stdout.write(`${text}\n`);
+    }
+    db.close();
+    return;
+  }
   if (command === "serve") {
     const db = openDb(config.dbPath);
     startServer(db);
     startScheduler(db);
     return;
   }
-  console.log(`usage: cli.ts <ingest|train|detect|tick|serve> [--dry-run] [--no-notify]`);
+  console.log(
+    `usage: cli.ts <ingest|reingest|train|detect|tick|export|serve> ` +
+      `[--dry-run] [--no-notify] [--out=FILE] [--since=DATE] [--until=DATE] [--include-derived]`,
+  );
 }
 
 await main();

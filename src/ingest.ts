@@ -6,8 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import ical from "ical";
 import { config } from "./config.ts";
 import { ingestHaConfidence } from "./ingest-ha.ts";
-import { getMeta, insertEvents, setMeta, upsertSleep, type Db } from "./db.ts";
-import type { RawEvent } from "./types.ts";
+import { getMeta, insertEvents, setMeta, upsertBuckets, upsertSleep, type Db } from "./db.ts";
+import type { BucketMeta, RawEvent } from "./types.ts";
 
 const ACTIVITY_TYPES = new Set([
   "currentwindow",
@@ -16,6 +16,27 @@ const ACTIVITY_TYPES = new Set([
   "web.tab.current",
   "app.editor.activity",
 ]);
+
+const ISO_PATTERN =
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/;
+
+export function parseIsoToNs(value: string): string | null {
+  const match = ISO_PATTERN.exec(value.trim());
+  if (!match) return null;
+  const [, date, hour, minute, second, fraction = "", zone = "Z"] = match;
+  const baseMs = Date.parse(`${date}T${hour}:${minute}:${second}Z`);
+  if (!Number.isFinite(baseMs)) return null;
+  let offsetMinutes = 0;
+  if (zone !== "Z") {
+    const sign = zone.startsWith("-") ? -1 : 1;
+    const digits = zone.slice(1).replace(":", "");
+    offsetMinutes = sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4)));
+  }
+  const fractional = (fraction + "000000000").slice(0, 9);
+  const ns =
+    (BigInt(baseMs) - BigInt(offsetMinutes) * 60_000n) * 1_000_000n + BigInt(fractional);
+  return ns.toString();
+}
 
 function hostnameFromUrl(value: unknown): string | null {
   if (typeof value !== "string" || value === "") return null;
@@ -26,20 +47,79 @@ function hostnameFromUrl(value: unknown): string | null {
   }
 }
 
-function extractFields(type: string, data: Record<string, unknown>): { app: string | null; title: string | null } {
+interface ExtractedFields {
+  app: string | null;
+  title: string | null;
+  classname: string | null;
+  package: string | null;
+  url: string | null;
+  audible: number | null;
+  incognito: number | null;
+  tabCount: number | null;
+  project: string | null;
+  language: string | null;
+  file: string | null;
+  status: string | null;
+}
+
+function extractFields(type: string, data: Record<string, unknown>): ExtractedFields {
   const asString = (value: unknown): string | null =>
     typeof value === "string" && value !== "" ? value : null;
+  const asFlag = (value: unknown): number | null => {
+    if (typeof value === "boolean") return value ? 1 : 0;
+    if (typeof value === "number" && Number.isFinite(value)) return value ? 1 : 0;
+    return null;
+  };
+  const asInteger = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : null;
+  const fields: ExtractedFields = {
+    app: null,
+    title: null,
+    classname: null,
+    package: null,
+    url: null,
+    audible: null,
+    incognito: null,
+    tabCount: null,
+    project: null,
+    language: null,
+    file: null,
+    status: null,
+  };
   switch (type) {
     case "web.tab.current":
-      return { app: hostnameFromUrl(data.url), title: asString(data.title) };
+      return {
+        ...fields,
+        app: hostnameFromUrl(data.url),
+        title: asString(data.title),
+        url: asString(data.url),
+        audible: asFlag(data.audible),
+        incognito: asFlag(data.incognito),
+        tabCount: asInteger(data.tabCount),
+      };
     case "app.editor.activity":
-      return { app: asString(data.project) ?? asString(data.language), title: asString(data.file) };
-    case "afkstatus":
-      return { app: asString(data.status), title: null };
+      return {
+        ...fields,
+        app: asString(data.project) ?? asString(data.language),
+        title: asString(data.file),
+        project: asString(data.project),
+        language: asString(data.language),
+        file: asString(data.file),
+      };
+    case "afkstatus": {
+      const status = asString(data.status);
+      return { ...fields, app: status, status };
+    }
     case "os.lockscreen.unlocks":
-      return { app: null, title: null };
+      return fields;
     default:
-      return { app: asString(data.app), title: asString(data.title) };
+      return {
+        ...fields,
+        app: asString(data.app),
+        title: asString(data.title),
+        classname: asString(data.classname),
+        package: asString(data.package),
+      };
   }
 }
 
@@ -47,23 +127,32 @@ function normalize(
   device: string,
   bucket: string,
   type: string,
-  startMs: number,
-  endMs: number,
+  startNs: string,
+  endNs: string,
   data: Record<string, unknown>,
+  durationS: number | null = null,
 ): RawEvent | null {
   if (!ACTIVITY_TYPES.has(type)) return null;
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
-  const start = Math.round(startMs);
-  const end = Math.max(start, Math.round(endMs));
-  const { app, title } = extractFields(type, data);
+  let start: bigint;
+  let end: bigint;
+  try {
+    start = BigInt(startNs);
+    end = BigInt(endNs);
+  } catch {
+    return null;
+  }
+  if (end < start) end = start;
+  const fields = extractFields(type, data);
   return {
     device: device || "unknown",
     bucket,
     type,
-    startMs: start,
-    endMs: end,
-    app,
-    title,
+    startMs: Number(start / 1_000_000n),
+    endMs: Number(end / 1_000_000n),
+    startNs: start.toString(),
+    endNs: end.toString(),
+    durationS: durationS ?? Number(end - start) / 1e9,
+    ...fields,
   };
 }
 
@@ -118,6 +207,14 @@ function openSource(file: string): DatabaseSync {
   }
 }
 
+function tableColumns(source: DatabaseSync, table: string): Set<string> {
+  return new Set(
+    (source.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function readAll(
@@ -148,11 +245,27 @@ export async function ingestAwsync(db: Db, dirs: string[]): Promise<number> {
       const watermark = Number(getMeta(db, metaKey) ?? 0);
       const source = openSource(file);
       let rows: Record<string, unknown>[] = [];
+      const buckets: BucketMeta[] = [];
       try {
+        const columns = tableColumns(source, "buckets");
+        const dataExpr = columns.has("data") ? "data" : "NULL";
+        const bucketRows = source
+          .prepare(`SELECT name, type, client, hostname, created, ${dataExpr} AS data FROM buckets`)
+          .all() as Record<string, unknown>[];
+        for (const row of bucketRows) {
+          buckets.push({
+            id: String(row.name ?? ""),
+            type: String(row.type ?? ""),
+            client: (row.client as string | null) ?? null,
+            hostname: (row.hostname as string | null) ?? null,
+            created: (row.created as string | null) ?? null,
+            data: typeof row.data === "string" ? row.data : null,
+          });
+        }
         rows = await readAll(
           source,
           `SELECT e.id AS id, b.name AS bucket, b.type AS type, b.hostname AS hostname,
-                  e.starttime / 1000000 AS startMs, e.endtime / 1000000 AS endMs, e.data AS data
+                  CAST(e.starttime AS TEXT) AS startNs, CAST(e.endtime AS TEXT) AS endNs, e.data AS data
            FROM events e JOIN buckets b ON b.id = e.bucketrow
            WHERE e.id > ? ORDER BY e.id ASC`,
           [watermark],
@@ -160,6 +273,7 @@ export async function ingestAwsync(db: Db, dirs: string[]): Promise<number> {
       } finally {
         source.close();
       }
+      upsertBuckets(db, buckets);
       if (rows.length === 0) continue;
       const events: RawEvent[] = [];
       let maxId = watermark;
@@ -175,8 +289,8 @@ export async function ingestAwsync(db: Db, dirs: string[]): Promise<number> {
           String(row.hostname ?? ""),
           String(row.bucket ?? ""),
           String(row.type ?? ""),
-          Number(row.startMs),
-          Number(row.endMs),
+          String(row.startNs ?? "0"),
+          String(row.endNs ?? "0"),
           data,
         );
         if (event) events.push(event);
@@ -196,7 +310,21 @@ export async function ingestAwServer(db: Db, files: string[]): Promise<number> {
       const watermark = Number(getMeta(db, metaKey) ?? 0);
       const source = openSource(dbFile);
       let rows: Record<string, unknown>[] = [];
+      const buckets: BucketMeta[] = [];
       try {
+        const bucketRows = source
+          .prepare("SELECT id, name, type, client, hostname, created, datastr FROM bucketmodel")
+          .all() as Record<string, unknown>[];
+        for (const row of bucketRows) {
+          buckets.push({
+            id: String(row.id ?? ""),
+            type: String(row.type ?? ""),
+            client: (row.client as string | null) ?? null,
+            hostname: (row.hostname as string | null) ?? null,
+            created: (row.created as string | null) ?? null,
+            data: typeof row.datastr === "string" ? row.datastr : null,
+          });
+        }
         rows = await readAll(
           source,
           `SELECT e.id AS id, b.type AS type, b.hostname AS hostname, b.id AS bucket,
@@ -208,14 +336,18 @@ export async function ingestAwServer(db: Db, files: string[]): Promise<number> {
       } finally {
         source.close();
       }
+      upsertBuckets(db, buckets);
       if (rows.length === 0) continue;
       const events: RawEvent[] = [];
       let maxId = watermark;
       for (const row of rows) {
         maxId = Math.max(maxId, Number(row.id));
-        const startMs = Date.parse(String(row.ts ?? ""));
-        if (!Number.isFinite(startMs)) continue;
-        const endMs = startMs + Number(row.duration ?? 0) * 1000;
+        const startNs = parseIsoToNs(String(row.ts ?? ""));
+        if (!startNs) continue;
+        const duration = Number(row.duration ?? 0);
+        const endNs = (
+          BigInt(startNs) + BigInt(Math.round((Number.isFinite(duration) ? duration : 0) * 1e9))
+        ).toString();
         let data: Record<string, unknown> = {};
         try {
           data = JSON.parse(String(row.data ?? "{}"));
@@ -226,9 +358,10 @@ export async function ingestAwServer(db: Db, files: string[]): Promise<number> {
           String(row.hostname ?? ""),
           String(row.bucket ?? ""),
           String(row.type ?? ""),
-          startMs,
-          endMs,
+          startNs,
+          endNs,
           data,
+          Number.isFinite(duration) ? duration : null,
         );
         if (event) events.push(event);
       }
@@ -239,23 +372,35 @@ export async function ingestAwServer(db: Db, files: string[]): Promise<number> {
   return written;
 }
 
+interface ExportBucket {
+  id?: string;
+  name?: string | null;
+  type?: string;
+  hostname?: string;
+  client?: string;
+  created?: string;
+  data?: Record<string, unknown>;
+  metadata?: Record<string, unknown> | null;
+  last_updated?: string | null;
+  events?: unknown[];
+}
+
 export async function ingestExports(db: Db, dirs: string[]): Promise<number> {
   let written = 0;
   for (const dir of dirs) {
     for (const file of await findFiles(dir, (name) => name.endsWith(".json"), 2)) {
       const stat = await fsp.stat(file);
-      const metaKey = `export:v3:${file}`;
+      const metaKey = `export:v4:${file}`;
       const previous = getMeta(db, metaKey);
       if (previous === `${stat.size}:${Math.round(stat.mtimeMs)}`) continue;
-      let parsed: {
-        buckets?: Record<string, { type?: string; hostname?: string; events?: unknown[] }>;
-      };
+      let parsed: { buckets?: Record<string, ExportBucket> };
       try {
         parsed = JSON.parse(await fsp.readFile(file, "utf8"));
       } catch {
         continue;
       }
       const events: RawEvent[] = [];
+      const buckets: BucketMeta[] = [];
       for (const [key, bucket] of Object.entries(parsed.buckets ?? {})) {
         const type = String(bucket.type ?? "");
         const rawHost = String(bucket.hostname ?? "");
@@ -265,15 +410,38 @@ export async function ingestExports(db: Db, dirs: string[]): Promise<number> {
             : /android/i.test(key)
               ? "phone-legacy"
               : "desktop-legacy";
+        buckets.push({
+          id: key,
+          type,
+          client: bucket.client ?? null,
+          hostname: rawHost || null,
+          created: bucket.created ?? null,
+          data: bucket.data ? JSON.stringify(bucket.data) : null,
+          metadata: bucket.metadata ? JSON.stringify(bucket.metadata) : null,
+          lastUpdated: bucket.last_updated ?? null,
+        });
         for (const raw of bucket.events ?? []) {
           const item = raw as { timestamp?: string; duration?: number; data?: Record<string, unknown> };
-          const startMs = Date.parse(String(item.timestamp ?? ""));
-          if (!Number.isFinite(startMs)) continue;
-          const endMs = startMs + Number(item.duration ?? 0) * 1000;
-          const event = normalize(device, key, type, startMs, endMs, item.data ?? {});
+          const startNs = parseIsoToNs(String(item.timestamp ?? ""));
+          if (!startNs) continue;
+          const duration = Number(item.duration ?? 0);
+          const safeDuration = Number.isFinite(duration) ? duration : 0;
+          const endNs = (
+            BigInt(startNs) + BigInt(Math.round(safeDuration * 1e9))
+          ).toString();
+          const event = normalize(
+            device,
+            key,
+            type,
+            startNs,
+            endNs,
+            item.data ?? {},
+            Number.isFinite(duration) ? duration : null,
+          );
           if (event) events.push(event);
         }
       }
+      upsertBuckets(db, buckets);
       written += insertEvents(db, events);
       setMeta(db, metaKey, `${stat.size}:${Math.round(stat.mtimeMs)}`);
     }

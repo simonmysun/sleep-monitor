@@ -10,6 +10,10 @@ export interface HaState {
   last_updated?: string;
 }
 
+function toNs(ms: number): string {
+  return (BigInt(Math.round(ms)) * 1_000_000n).toString();
+}
+
 export function parseConfidenceSeries(entity: string, series: HaState[]): RawEvent[] {
   const events: RawEvent[] = [];
   for (const item of series) {
@@ -23,6 +27,8 @@ export function parseConfidenceSeries(entity: string, series: HaState[]): RawEve
       type: "sleep_confidence",
       startMs: time,
       endMs: time,
+      startNs: toNs(time),
+      endNs: toNs(time),
       app: entity,
       title: null,
       value: raw,
@@ -64,12 +70,15 @@ export function readStatistics(file: string, entities: string[], sinceMs: number
     for (const row of rows) {
       const value = Number(row.mean);
       if (!Number.isFinite(value)) continue;
+      const time = Math.round(Number(row.ts) * 1000);
       events.push({
         device: "ha",
         bucket: "sleep_confidence_hourly",
         type: "sleep_confidence_hourly",
-        startMs: Math.round(Number(row.ts) * 1000),
-        endMs: Math.round(Number(row.ts) * 1000),
+        startMs: time,
+        endMs: time,
+        startNs: toNs(time),
+        endNs: toNs(time),
         app: row.entity,
         title: null,
         value,
@@ -97,12 +106,15 @@ function readRecorder(file: string, entities: string[], sinceMs: number): RawEve
     for (const row of rows) {
       const value = Number(row.state);
       if (!Number.isFinite(value)) continue;
+      const time = Math.round(Number(row.ts) * 1000);
       events.push({
         device: "ha",
         bucket: "sleep_confidence",
         type: "sleep_confidence",
-        startMs: Math.round(Number(row.ts) * 1000),
-        endMs: Math.round(Number(row.ts) * 1000),
+        startMs: time,
+        endMs: time,
+        startNs: toNs(time),
+        endNs: toNs(time),
         app: row.entity,
         title: null,
         value,

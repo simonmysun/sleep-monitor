@@ -147,7 +147,25 @@ npm run train          # fit src/model/weights.json
 npm run detect:dry     # inspect candidates without writing
 npm run tick           # ingest + detect + notify (what cron runs)
 npm run serve          # dashboard on http://localhost:3000
+node src/cli.ts export --out=aw-buckets-export.json   # ActivityWatch JSON
+node src/cli.ts reingest                               # rebuild events from sources
 ```
+
+## Event storage and export
+
+`event` keeps the original ActivityWatch fields instead of one JSON blob:
+`start_ns` / `end_ns` (nanosecond strings, exact), `duration_s`, `app`, `title`,
+`classname`, `package`, `url`, `audible`, `incognito`, `tab_count`, `project`,
+`language`, `file`, `status`, plus `value` for the Home Assistant confidence
+sensor. Bucket metadata (`type`, `client`, `hostname`, `created`, `data`,
+`metadata`, `last_updated`) lives in the `bucket` table.
+
+`node src/cli.ts export [--out=FILE] [--since=DATE] [--until=DATE]` writes the
+ActivityWatch export format (`{buckets: {...}}` with ISO timestamps, durations
+in seconds and the type-specific `data` object), which can be re-imported with
+`AW_EXPORT_DIRS`. Derived confidence series are excluded unless
+`--include-derived` is given. `reingest` wipes `event`/`bucket` and re-reads every
+configured source; the `sleep` table is left untouched.
 
 ## Configuration
 
@@ -345,6 +363,10 @@ src/
   config.ts     environment configuration
   db.ts         schema and queries (node:sqlite)
   ingest.ts     aw-sync / aw-server / JSON exports / ICS
+  ingest-ha.ts  Home Assistant sleep confidence (recorder / REST)
+  export.ts     ActivityWatch JSON export
+  fatigue.ts    two-compartment fatigue model
+  schedule.ts   in-process tick / retrain scheduler
   detect.ts     interval building, candidates, features
   pipeline.ts   scoring and detection runs
   model.ts      logistic regression + evaluation

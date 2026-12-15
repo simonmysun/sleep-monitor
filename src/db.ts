@@ -1,5 +1,40 @@
 import { DatabaseSync } from "node:sqlite";
-import type { RawEvent, SleepKind, SleepRow, SleepSource, SleepState } from "./types.ts";
+import type { BucketMeta, RawEvent, SleepKind, SleepRow, SleepSource, SleepState } from "./types.ts";
+
+const EVENT_COLUMN_DEFS: [string, string][] = [
+  ["id", "INTEGER PRIMARY KEY"],
+  ["device", "TEXT NOT NULL"],
+  ["bucket", "TEXT NOT NULL"],
+  ["type", "TEXT NOT NULL"],
+  ["start_ms", "INTEGER NOT NULL"],
+  ["end_ms", "INTEGER NOT NULL"],
+  ["start_ns", "TEXT"],
+  ["end_ns", "TEXT"],
+  ["duration_s", "REAL"],
+  ["app", "TEXT"],
+  ["title", "TEXT"],
+  ["value", "REAL"],
+  ["classname", "TEXT"],
+  ["package", "TEXT"],
+  ["url", "TEXT"],
+  ["audible", "INTEGER"],
+  ["incognito", "INTEGER"],
+  ["tab_count", "INTEGER"],
+  ["project", "TEXT"],
+  ["language", "TEXT"],
+  ["file", "TEXT"],
+  ["status", "TEXT"],
+];
+
+const EVENT_OUTSIDE_KEYS = new Set(["id"]);
+
+const EVENT_INSERT_COLUMNS = EVENT_COLUMN_DEFS.map(([name]) => name).filter(
+  (name) => !EVENT_OUTSIDE_KEYS.has(name),
+);
+
+const IDENTITY_INDEX_SQL =
+  "CREATE UNIQUE INDEX event_identity ON event(device, bucket, start_ms, end_ms, " +
+  "ifnull(app,''), ifnull(title,''), ifnull(url,''), ifnull(classname,''), ifnull(package,''), ifnull(file,''))";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS event (
@@ -9,14 +44,36 @@ CREATE TABLE IF NOT EXISTS event (
   type TEXT NOT NULL,
   start_ms INTEGER NOT NULL,
   end_ms INTEGER NOT NULL,
+  start_ns TEXT,
+  end_ns TEXT,
+  duration_s REAL,
   app TEXT,
   title TEXT,
-  value REAL
+  value REAL,
+  classname TEXT,
+  package TEXT,
+  url TEXT,
+  audible INTEGER,
+  incognito INTEGER,
+  tab_count INTEGER,
+  project TEXT,
+  language TEXT,
+  file TEXT,
+  status TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS event_identity
-  ON event(device, bucket, start_ms, end_ms, ifnull(app,''), ifnull(title,''));
 CREATE INDEX IF NOT EXISTS event_window ON event(start_ms, end_ms);
 CREATE INDEX IF NOT EXISTS event_type_window ON event(type, start_ms);
+
+CREATE TABLE IF NOT EXISTS bucket (
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL DEFAULT '',
+  client TEXT,
+  hostname TEXT,
+  created TEXT,
+  data TEXT,
+  metadata TEXT,
+  last_updated TEXT
+);
 
 CREATE TABLE IF NOT EXISTS sleep (
   id INTEGER PRIMARY KEY,
@@ -42,15 +99,35 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
 export type Db = DatabaseSync;
 
+function normalizeSql(sql: string): string {
+  return sql.replace(/\s+/g, " ").trim();
+}
+
+function ensureEventSchema(db: Db): void {
+  const existing = new Set(
+    (db.prepare("PRAGMA table_info(event)").all() as { name: string }[]).map((column) => column.name),
+  );
+  for (const [name, definition] of EVENT_COLUMN_DEFS) {
+    if (existing.has(name)) continue;
+    const alterDefinition = definition.replace(/\s+PRIMARY KEY$/, "");
+    db.exec(`ALTER TABLE event ADD COLUMN ${name} ${alterDefinition};`);
+  }
+  const index = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'event_identity'")
+    .get() as { sql: string } | undefined;
+  if (!index || normalizeSql(index.sql) !== normalizeSql(IDENTITY_INDEX_SQL)) {
+    db.exec("DROP INDEX IF EXISTS event_identity;");
+    db.exec(`${IDENTITY_INDEX_SQL};`);
+  }
+}
+
 export function openDb(path: string): Db {
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode=WAL;");
   db.exec("PRAGMA synchronous=NORMAL;");
+  db.exec("PRAGMA busy_timeout=8000;");
   db.exec(SCHEMA);
-  const columns = db.prepare("PRAGMA table_info(event)").all() as { name: string }[];
-  if (!columns.some((column) => column.name === "value")) {
-    db.exec("ALTER TABLE event ADD COLUMN value REAL;");
-  }
+  ensureEventSchema(db);
   return db;
 }
 
@@ -65,25 +142,79 @@ export function setMeta(db: Db, key: string, value: string): void {
   ).run(key, value);
 }
 
+export function deleteMeta(db: Db, pattern: string): void {
+  db.prepare("DELETE FROM meta WHERE k LIKE ?").run(pattern);
+}
+
+export function upsertBuckets(db: Db, buckets: BucketMeta[]): void {
+  if (buckets.length === 0) return;
+  const stmt = db.prepare(
+    `INSERT INTO bucket(id, type, client, hostname, created, data, metadata, last_updated)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       type = excluded.type,
+       client = COALESCE(excluded.client, bucket.client),
+       hostname = COALESCE(excluded.hostname, bucket.hostname),
+       created = COALESCE(excluded.created, bucket.created),
+       data = COALESCE(excluded.data, bucket.data),
+       metadata = COALESCE(excluded.metadata, bucket.metadata),
+       last_updated = COALESCE(excluded.last_updated, bucket.last_updated)`,
+  );
+  db.exec("BEGIN");
+  try {
+    for (const bucket of buckets) {
+      stmt.run(
+        bucket.id,
+        bucket.type,
+        bucket.client ?? null,
+        bucket.hostname ?? null,
+        bucket.created ?? null,
+        bucket.data ?? null,
+        bucket.metadata ?? null,
+        bucket.lastUpdated ?? null,
+      );
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function insertEvents(db: Db, events: RawEvent[]): number {
   if (events.length === 0) return 0;
-  const stmt = db.prepare(
-    "INSERT OR IGNORE INTO event(device, bucket, type, start_ms, end_ms, app, title, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  );
+  const columns = EVENT_INSERT_COLUMNS.join(", ");
+  const placeholders = EVENT_INSERT_COLUMNS.map(() => "?").join(", ");
+  const stmt = db.prepare(`INSERT OR IGNORE INTO event(${columns}) VALUES (${placeholders})`);
   let written = 0;
   db.exec("BEGIN");
   try {
     for (const event of events) {
-      const result = stmt.run(
-        event.device,
-        event.bucket,
-        event.type,
-        event.startMs,
-        event.endMs,
-        event.app,
-        event.title,
-        event.value ?? null,
-      );
+      const value = {
+        device: event.device,
+        bucket: event.bucket,
+        type: event.type,
+        start_ms: event.startMs,
+        end_ms: event.endMs,
+        start_ns: event.startNs ?? null,
+        end_ns: event.endNs ?? null,
+        duration_s: event.durationS ?? null,
+        app: event.app,
+        title: event.title,
+        value: event.value ?? null,
+        classname: event.classname ?? null,
+        package: event.package ?? null,
+        url: event.url ?? null,
+        audible: event.audible ?? null,
+        incognito: event.incognito ?? null,
+        tab_count: event.tabCount ?? null,
+        project: event.project ?? null,
+        language: event.language ?? null,
+        file: event.file ?? null,
+        status: event.status ?? null,
+      } as Record<string, unknown>;
+      const params = EVENT_INSERT_COLUMNS.map((name) => value[name] ?? null);
+      const result = stmt.run(...(params as (string | number | null)[]));
       written += Number(result.changes);
     }
     db.exec("COMMIT");
