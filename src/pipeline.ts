@@ -191,11 +191,18 @@ export function runDetect(
       result.filtered += 1;
       continue;
     }
-    const overlap = existing.reduce(
-      (best, row) => Math.max(best, overlapFraction(item.candidate, row)),
-      0,
-    );
-    if (overlap >= 0.5) {
+    const candidateSpan = item.candidate.endMs - item.candidate.startMs;
+    const covered = existing.some((row) => {
+      const overlap =
+        Math.min(item.candidate.endMs, row.end_ms) - Math.max(item.candidate.startMs, row.start_ms);
+      if (overlap <= 0) return false;
+      const rowSpan = row.end_ms - row.start_ms;
+      // A candidate that mostly overlaps a recorded sleep, or that contains a
+      // recorded sleep (e.g. the user trimmed the calendar event to the actual
+      // hours), is the same episode and must not be proposed again.
+      return overlap / candidateSpan >= 0.5 || (rowSpan > 0 && overlap / rowSpan >= 0.5);
+    });
+    if (covered) {
       result.skipped += 1;
       continue;
     }
