@@ -224,18 +224,44 @@ export function confidenceStats(
   };
 }
 
+export function unionHours(
+  spans: { start: number; end: number }[],
+  from: number,
+  to: number,
+): number {
+  const clipped: [number, number][] = [];
+  for (const span of spans) {
+    const start = Math.max(span.start, from);
+    const end = Math.min(span.end, to);
+    if (end > start) clipped.push([start, end]);
+  }
+  clipped.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let cursorStart = Number.NaN;
+  let cursorEnd = Number.NaN;
+  for (const [start, end] of clipped) {
+    if (Number.isNaN(cursorEnd) || start > cursorEnd) {
+      if (!Number.isNaN(cursorEnd)) total += cursorEnd - cursorStart;
+      cursorStart = start;
+      cursorEnd = end;
+    } else {
+      cursorEnd = Math.max(cursorEnd, end);
+    }
+  }
+  if (!Number.isNaN(cursorEnd)) total += cursorEnd - cursorStart;
+  return total / HOUR;
+}
+
 export function featuresOf(candidate: Candidate, context: FeatureContext): FeatureBag {
   const hour = localHour(candidate.startMs, context.timeZone);
   const angle = (2 * Math.PI * hour) / 24;
   const lastDeviceIsPhone = context.phoneDevices.has(candidate.lastEvent.device);
   const nextDeviceIsPhone = context.phoneDevices.has(candidate.nextEvent.device);
-  const dayStart = candidate.startMs - 24 * HOUR;
-  let previousSleep = 0;
-  for (const sleep of context.confirmedSleep) {
-    if (sleep.end_ms <= candidate.startMs && sleep.end_ms > dayStart) {
-      previousSleep += Math.max(0, sleep.end_ms - Math.max(sleep.start_ms, dayStart)) / HOUR;
-    }
-  }
+  const previousSleep = unionHours(
+    context.confirmedSleep.map((sleep) => ({ start: sleep.start_ms, end: sleep.end_ms })),
+    candidate.startMs - 24 * HOUR,
+    candidate.startMs,
+  );
   const fatigue = context.fatigue.at(candidate.startMs);
   let stats = confidenceStats(candidate, context.confidenceFine, context.confidenceStepMs);
   if (stats.coverageMs < context.confidenceMinCoverageMs) {

@@ -84,7 +84,16 @@ export function computeFatigueSeries(
 ): FatigueSeries {
   const ordered = [...sleep].sort((a, b) => a.start - b.start);
   const warmup = from - CHRONIC_LOOKBACK_DAYS * 24 * HOUR_MS - ACUTE_LOOKBACK_HOURS * HOUR_MS;
-  const segments = buildSegments(ordered, warmup, to, config);
+  const merged: { start: number; end: number }[] = [];
+  for (const interval of ordered) {
+    const previous = merged.at(-1);
+    if (previous && interval.start <= previous.end) {
+      previous.end = Math.max(previous.end, interval.end);
+    } else {
+      merged.push({ start: interval.start, end: interval.end });
+    }
+  }
+  const segments = buildSegments(merged, warmup, to, config);
   const steps = Math.max(1, Math.ceil((to - from) / stepMs) + 1);
   const acute = new Float64Array(steps);
   const chronic = new Float64Array(steps);

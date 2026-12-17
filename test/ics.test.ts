@@ -19,7 +19,7 @@ function writeIcs(dir: string, events: { uid: string; start: string; end: string
   return file;
 }
 
-test("ingestIcs adds labels and confirms a pending candidate it covers", async () => {
+test("ingestIcs adds labels and replaces a pending candidate it covers", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleep-ics-"));
   const db = openDb(path.join(dir, "sleep.db"));
   const startMs = Date.parse("2026-12-11T04:37:00Z");
@@ -46,7 +46,7 @@ test("ingestIcs adds labels and confirms a pending candidate it covers", async (
   }[];
   assert.deepEqual(
     rows.map((row) => `${row.source}/${row.state}`),
-    ["inferred/confirmed", "calendar/confirmed"],
+    ["calendar/confirmed"],
   );
   db.close();
 });

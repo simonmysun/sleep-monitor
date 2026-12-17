@@ -458,18 +458,30 @@ async function readIcs(source: string): Promise<string> {
   return fsp.readFile(source, "utf8");
 }
 
-function confirmOverlapping(db: Db, startMs: number, endMs: number): void {
-  const span = endMs - startMs;
-  if (span <= 0) return;
-  const rows = db
-    .prepare("SELECT id, start_ms, end_ms FROM sleep WHERE state = 'pending'")
+function reconcileCalendar(db: Db): number {
+  const calendar = db
+    .prepare("SELECT start_ms, end_ms FROM sleep WHERE source = 'calendar' AND state = 'confirmed'")
+    .all() as { start_ms: number; end_ms: number }[];
+  if (calendar.length === 0) return 0;
+  const inferred = db
+    .prepare("SELECT id, start_ms, end_ms FROM sleep WHERE source = 'inferred'")
     .all() as { id: number; start_ms: number; end_ms: number }[];
-  for (const row of rows) {
-    const overlap = Math.min(row.end_ms, endMs) - Math.max(row.start_ms, startMs);
-    if (overlap / span >= 0.5) {
-      db.prepare("UPDATE sleep SET state = 'confirmed', decided_ms = ? WHERE id = ?").run(Date.now(), row.id);
+  const remove = db.prepare("DELETE FROM sleep WHERE id = ?");
+  let removed = 0;
+  for (const row of inferred) {
+    const span = row.end_ms - row.start_ms;
+    for (const event of calendar) {
+      const overlap = Math.min(row.end_ms, event.end_ms) - Math.max(row.start_ms, event.start_ms);
+      if (overlap <= 0) continue;
+      const reference = Math.min(span, event.end_ms - event.start_ms);
+      if (reference > 0 && overlap / reference >= 0.5) {
+        remove.run(row.id);
+        removed += 1;
+        break;
+      }
     }
   }
+  return removed;
 }
 
 export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
@@ -501,7 +513,6 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
           hours >= 1.5 ? "night" : "nap",
           uid,
         );
-        confirmOverlapping(db, startMs, endMs);
         continue;
       }
       upsertSleep(db, {
@@ -515,9 +526,9 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
         decidedMs: Date.now(),
       });
       written += 1;
-      confirmOverlapping(db, startMs, endMs);
     }
   }
+  reconcileCalendar(db);
   return written;
 }
 
