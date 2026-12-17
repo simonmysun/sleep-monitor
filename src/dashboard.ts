@@ -278,9 +278,9 @@ export function renderDashboard(db: DatabaseSync): string {
   .timeline { position: relative; }
   .axis { display: flex; margin-left: 76px; height: 16px; position: relative; font-size: 10px; color: #8b949e; }
   .axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
-  .row { display: flex; align-items: center; min-height: 24px; margin: 2px 0; }
-  .label { width: 76px; flex: none; font-size: 12px; color: #6b7280; padding-right: 8px; text-align: right; }
-  .track { position: relative; flex: 1; min-width: 0; background: #f6f8fa; border-radius: 4px; overflow: hidden; }
+  .row { display: flex; align-items: stretch; min-height: 24px; margin: 2px 0; }
+  .label { width: 76px; flex: none; font-size: 12px; color: #6b7280; padding-right: 8px; text-align: right; display: flex; align-items: center; justify-content: flex-end; }
+  .track { position: relative; flex: 1; min-width: 0; background: #f6f8fa; border-radius: 4px; overflow: hidden; min-height: 20px; }
   .track .grid-line { position: absolute; top: 0; bottom: 0; width: 1px; background: #e8ebee; }
   .seg { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; overflow: hidden; font-size: 10px; line-height: 20px; padding: 0 3px; white-space: nowrap; color: #fff; cursor: default; }
   .seg.cal { background: #3b82f6; }
@@ -488,6 +488,8 @@ export function renderDashboard(db: DatabaseSync): string {
       if (data.ticks.length > 25 && data.ticks.indexOf(tick) % 2 !== 0) return;
       var s = document.createElement("span");
       s.style.left = pct(tick.t, data) + "%";
+      if (tick.t === data.from) s.style.transform = "none";
+      else if (tick.t === data.to) s.style.transform = "translateX(-100%)";
       s.textContent = tick.label;
       axis.appendChild(s);
     });
