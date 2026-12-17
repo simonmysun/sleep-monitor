@@ -246,7 +246,7 @@ export function renderDashboard(db: DatabaseSync): string {
             `<a class="no" href="${decisionLink(row, "ignore")}">忽略</a> ` +
             `<a href="${escapeHtml(calendarLink(row))}" target="_blank" rel="noopener">+gcal</a>`
           : "";
-      return `<tr>
+      return `<tr class="pending-row" data-start="${row.start_ms}" data-end="${row.end_ms}">
         <td>${escapeHtml(time(row.start_ms))}</td>
         <td>${escapeHtml(time(row.end_ms))}</td>
         <td>${durationHours(row)}</td>
@@ -289,6 +289,10 @@ export function renderDashboard(db: DatabaseSync): string {
   .seg.sleep.ignored { background: #9ca3af; }
   .seg.afknot { background: #10b981; }
   .seg.afk { background: #e5e7eb; color: #4b5563; }
+  .seg.ghost { background: rgba(217,119,6,0.12); color: #b45309; border: 1px dashed #d97706; top: 2px; bottom: 2px; line-height: 18px; }
+  .range { position: absolute; top: 0; bottom: 0; background: rgba(217, 119, 6, 0.14); border-left: 1px dashed #d97706; border-right: 1px dashed #d97706; pointer-events: none; }
+  .pending-row { cursor: pointer; }
+  .pending-row:hover { background: #fff7ed; }
   .unlock { position: absolute; top: 5px; bottom: 5px; width: 2px; background: #f97316; border-radius: 1px; }
   .conf { width: 100%; height: 44px; display: block; }
   .sleeps { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -319,7 +323,7 @@ export function renderDashboard(db: DatabaseSync): string {
     ${
       pendingRows.length === 0
         ? '<p class="muted">没有待确认的睡眠段。</p>'
-        : `<table class="sleeps"><thead><tr><th>开始</th><th>结束</th><th>时长</th><th>p</th><th>最后应用</th><th>睡眠置信度</th><th></th></tr></thead><tbody>${pendingHtml}</tbody></table>`
+        : `<table class="sleeps" id="pending"><thead><tr><th>开始</th><th>结束</th><th>时长</th><th>模型 p</th><th>最后应用</th><th>手机睡眠置信度</th><th></th></tr></thead><tbody>${pendingHtml}</tbody></table>`
     }
   </div>
 </main>
@@ -394,6 +398,7 @@ export function renderDashboard(db: DatabaseSync): string {
   function renderSleep(data) {
     if (!data.sleep.length) return;
     var track = makeRow(timeline, "睡眠");
+    track.dataset.track = "sleep";
     addGrid(track, data);
     data.sleep.forEach(function (sl) {
       var el = document.createElement("div");
@@ -408,7 +413,7 @@ export function renderDashboard(db: DatabaseSync): string {
   }
 
   function renderConfidence(data) {
-    var track = makeRow(timeline, "置信度");
+    var track = makeRow(timeline, "手机置信度");
     addGrid(track, data);
     var NS = "http://www.w3.org/2000/svg";
     var svg = document.createElementNS(NS, "svg");
@@ -480,7 +485,65 @@ export function renderDashboard(db: DatabaseSync): string {
     });
   }
 
+  var state = null;
+  var dayCache = {};
+  var preview = null;
+
+  function dateOfMs(ms) {
+    return new Intl.DateTimeFormat("sv-SE", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+  }
+
+  function clearPreview() {
+    document.querySelectorAll(".range, .seg.ghost").forEach(function (el) { el.remove(); });
+  }
+
+  function applyPreview() {
+    clearPreview();
+    if (!preview || !state || state.date !== dateOfMs(preview.s)) return;
+    var s = Math.max(preview.s, state.from), e = Math.min(preview.e, state.to);
+    if (e <= s) return;
+    var left = pct(s, state) + "%";
+    var width = Math.max(0.5, pct(e, state) - pct(s, state)) + "%";
+    document.querySelectorAll(".track").forEach(function (track) {
+      var el = document.createElement("div");
+      el.className = "range";
+      el.style.left = left;
+      el.style.width = width;
+      track.appendChild(el);
+    });
+    var sleepTrack = document.querySelector('.track[data-track="sleep"]');
+    if (sleepTrack) {
+      var g = document.createElement("div");
+      g.className = "seg ghost";
+      g.style.left = left;
+      g.style.width = width;
+      g.textContent = "待确认 " + ((preview.e - preview.s) / 3600000).toFixed(1) + "h";
+      g.title = fmtRange(preview.s, preview.e);
+      sleepTrack.appendChild(g);
+    }
+  }
+
+  function previewRow(tr) {
+    preview = { s: Number(tr.dataset.start), e: Number(tr.dataset.end) };
+    var day = dateOfMs(preview.s);
+    if (!state || state.date !== day) load(day);
+    else applyPreview();
+  }
+
+  function attachPendingRows() {
+    document.querySelectorAll("#pending tr[data-start]").forEach(function (tr) {
+      tr.addEventListener("mouseenter", function () { previewRow(tr); });
+      tr.addEventListener("mouseleave", function () { preview = null; clearPreview(); });
+      tr.addEventListener("click", function (ev) {
+        if (ev.target && ev.target.closest && ev.target.closest("a")) return;
+        preview = { s: Number(tr.dataset.start), e: Number(tr.dataset.end) };
+        load(dateOfMs(preview.s)).then(applyPreview);
+      });
+    });
+  }
+
   function render(data) {
+    state = data;
     timeline.innerHTML = "";
     var axis = document.createElement("div");
     axis.className = "axis";
@@ -501,15 +564,17 @@ export function renderDashboard(db: DatabaseSync): string {
       if (def.markers) renderMarkers(data, def);
       else renderSegments(data, def);
     });
+    applyPreview();
   }
 
   function load(date) {
-    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return;
+    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return Promise.resolve();
     dateInput.value = date;
     try { history.replaceState(null, "", "?date=" + date); } catch (e) {}
-    fetch("/api/day?date=" + encodeURIComponent(date))
+    if (dayCache[date]) { render(dayCache[date]); return Promise.resolve(); }
+    return fetch("/api/day?date=" + encodeURIComponent(date))
       .then(function (r) { return r.json(); })
-      .then(render)
+      .then(function (data) { dayCache[date] = data; render(data); })
       .catch(function (e) { timeline.textContent = "加载失败: " + e; });
   }
 
@@ -524,6 +589,7 @@ export function renderDashboard(db: DatabaseSync): string {
   document.getElementById("todayBtn").addEventListener("click", function () { load(${JSON.stringify(today)}); });
   dateInput.addEventListener("change", function () { load(dateInput.value); });
 
+  attachPendingRows();
   var initial = new URLSearchParams(location.search).get("date") || dateInput.value;
   load(initial);
 })();
