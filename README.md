@@ -346,7 +346,8 @@ at the raw sensor before the recorder path existed.
 
 | Route | Purpose |
 |---|---|
-| `GET /` | dashboard: pending and recorded sleep |
+| `GET /` | dashboard: per-day timeline (ActivityWatch tracks, sleep confidence, sleep candidates, all calendar events) plus pending confirmations |
+| `GET /api/day?date=YYYY-MM-DD` | JSON for one local day: merged activity segments per track, confidence series, sleep rows, calendar events |
 | `GET /api/state` | JSON dump of the `sleep` table |
 | `GET /decision/:id/confirm?sig=` | confirm a pending record (HMAC, from email) |
 | `GET /decision/:id/ignore?sig=` | mark as not sleep |
