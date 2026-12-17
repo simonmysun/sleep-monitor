@@ -367,8 +367,9 @@ export function renderDashboard(db: DatabaseSync): string {
 
   function pct(t, data) { return (t - data.from) / (data.to - data.from) * 100; }
 
+  var CAL_ROW_HEIGHT = 48;
+
   function renderCalendar(data) {
-    if (!data.calendar.length) return;
     var sorted = data.calendar.slice().sort(function (a, b) { return a.s - b.s || a.e - b.e; });
     var lanes = [];
     sorted.forEach(function (ev) {
@@ -379,16 +380,18 @@ export function renderDashboard(db: DatabaseSync): string {
       if (!placed) { ev.lane = lanes.length; lanes.push(ev.e); }
     });
     var row = makeRow(timeline, "日历");
-    row.style.height = (Math.max(1, lanes.length) * 22 + 4) + "px";
+    row.style.height = CAL_ROW_HEIGHT + "px";
     addGrid(row, data);
+    var laneHeight = Math.min(22, (CAL_ROW_HEIGHT - 4) / Math.max(1, lanes.length));
     sorted.forEach(function (ev) {
       var el = document.createElement("div");
       el.className = "seg cal";
       el.style.left = pct(Math.max(ev.s, data.from), data) + "%";
       el.style.width = Math.max(0.5, pct(Math.min(ev.e, data.to), data) - pct(Math.max(ev.s, data.from), data)) + "%";
-      el.style.top = (ev.lane * 22 + 2) + "px";
+      el.style.top = (ev.lane * laneHeight + 2) + "px";
       el.style.bottom = "auto";
-      el.style.height = "18px";
+      el.style.height = Math.max(8, laneHeight - 4) + "px";
+      el.style.lineHeight = Math.max(8, laneHeight - 4) + "px";
       el.textContent = ev.summary;
       el.title = ev.summary + "\\n" + fmtRange(ev.s, ev.e);
       row.appendChild(el);
@@ -396,7 +399,6 @@ export function renderDashboard(db: DatabaseSync): string {
   }
 
   function renderSleep(data) {
-    if (!data.sleep.length) return;
     var track = makeRow(timeline, "睡眠");
     track.dataset.track = "sleep";
     addGrid(track, data);
@@ -457,10 +459,9 @@ export function renderDashboard(db: DatabaseSync): string {
   }
 
   function renderSegments(data, def) {
-    if (!def.segments || !def.segments.length) return;
     var track = makeRow(timeline, def.label);
     addGrid(track, data);
-    def.segments.forEach(function (seg) {
+    (def.segments || []).forEach(function (seg) {
       var el = document.createElement("div");
       el.className = "seg";
       el.style.left = pct(seg.s, data) + "%";
@@ -473,10 +474,9 @@ export function renderDashboard(db: DatabaseSync): string {
   }
 
   function renderMarkers(data, def) {
-    if (!def.markers || !def.markers.length) return;
     var track = makeRow(timeline, def.label);
     addGrid(track, data);
-    def.markers.forEach(function (t) {
+    (def.markers || []).forEach(function (t) {
       var el = document.createElement("div");
       el.className = "unlock";
       el.style.left = pct(t, data) + "%";
@@ -567,15 +567,21 @@ export function renderDashboard(db: DatabaseSync): string {
     applyPreview();
   }
 
+  var loadSeq = 0;
+
   function load(date) {
     if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return Promise.resolve();
+    var seq = ++loadSeq;
     dateInput.value = date;
     try { history.replaceState(null, "", "?date=" + date); } catch (e) {}
     if (dayCache[date]) { render(dayCache[date]); return Promise.resolve(); }
     return fetch("/api/day?date=" + encodeURIComponent(date))
       .then(function (r) { return r.json(); })
-      .then(function (data) { dayCache[date] = data; render(data); })
-      .catch(function (e) { timeline.textContent = "加载失败: " + e; });
+      .then(function (data) {
+        dayCache[date] = data;
+        if (seq === loadSeq) render(data);
+      })
+      .catch(function (e) { if (seq === loadSeq) timeline.textContent = "加载失败: " + e; });
   }
 
   function shiftDate(delta) {
