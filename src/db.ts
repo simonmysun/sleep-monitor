@@ -94,6 +94,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS sleep_key ON sleep(key);
 CREATE UNIQUE INDEX IF NOT EXISTS sleep_uid ON sleep(uid) WHERE uid IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sleep_window ON sleep(start_ms, end_ms);
 
+CREATE TABLE IF NOT EXISTS calendar_event (
+  uid TEXT PRIMARY KEY,
+  summary TEXT NOT NULL,
+  start_ms INTEGER NOT NULL,
+  end_ms INTEGER NOT NULL,
+  all_day INTEGER NOT NULL DEFAULT 0,
+  location TEXT
+);
+CREATE INDEX IF NOT EXISTS calendar_event_window ON calendar_event(start_ms, end_ms);
+
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 `;
 
@@ -243,6 +253,56 @@ export function sleepBetween(db: Db, startMs: number, endMs: number): SleepRow[]
 
 export function allSleep(db: Db): SleepRow[] {
   return db.prepare("SELECT * FROM sleep ORDER BY start_ms ASC").all() as unknown as SleepRow[];
+}
+
+export interface CalendarEventInput {
+  uid: string;
+  summary: string;
+  startMs: number;
+  endMs: number;
+  allDay?: boolean;
+  location?: string | null;
+}
+
+export interface CalendarEventRow {
+  uid: string;
+  summary: string;
+  start_ms: number;
+  end_ms: number;
+  all_day: number;
+  location: string | null;
+}
+
+export function replaceCalendarEvents(db: Db, events: CalendarEventInput[]): void {
+  const stmt = db.prepare(
+    "INSERT OR REPLACE INTO calendar_event(uid, summary, start_ms, end_ms, all_day, location) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  db.exec("BEGIN");
+  try {
+    db.exec("DELETE FROM calendar_event");
+    for (const event of events) {
+      stmt.run(
+        event.uid,
+        event.summary,
+        event.startMs,
+        event.endMs,
+        event.allDay ? 1 : 0,
+        event.location ?? null,
+      );
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function calendarEventsBetween(db: Db, startMs: number, endMs: number): CalendarEventRow[] {
+  return db
+    .prepare(
+      "SELECT uid, summary, start_ms, end_ms, all_day, location FROM calendar_event WHERE end_ms >= ? AND start_ms <= ? ORDER BY start_ms ASC",
+    )
+    .all(startMs, endMs) as unknown as CalendarEventRow[];
 }
 
 export interface SleepInput {

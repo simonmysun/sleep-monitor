@@ -6,7 +6,16 @@ import { DatabaseSync } from "node:sqlite";
 import ical from "ical";
 import { config } from "./config.ts";
 import { ingestHaConfidence } from "./ingest-ha.ts";
-import { getMeta, insertEvents, setMeta, upsertBuckets, upsertSleep, type Db } from "./db.ts";
+import {
+  getMeta,
+  insertEvents,
+  replaceCalendarEvents,
+  setMeta,
+  upsertBuckets,
+  upsertSleep,
+  type CalendarEventInput,
+  type Db,
+} from "./db.ts";
 import type { BucketMeta, RawEvent } from "./types.ts";
 
 const ACTIVITY_TYPES = new Set([
@@ -484,23 +493,67 @@ function reconcileCalendar(db: Db): number {
   return removed;
 }
 
+const DAY_MS = 86_400_000;
+
+function isAllDaySpan(start: Date, end: Date): boolean {
+  const span = end.getTime() - start.getTime();
+  if (span < DAY_MS || span % DAY_MS !== 0) return false;
+  return start.getTime() % DAY_MS === end.getTime() % DAY_MS;
+}
+
 export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
   let written = 0;
+  const calendarEvents: CalendarEventInput[] = [];
+  const now = Date.now();
+  const horizonStart = now - 3 * 365 * DAY_MS;
+  const horizonEnd = now + 365 * DAY_MS;
   for (const source of sources) {
     const text = await readIcs(source);
     const parsed = ical.parseICS(text);
-    for (const [key, component] of Object.entries(parsed)) {
+    for (const [key, rawComponent] of Object.entries(parsed)) {
+      const component = rawComponent as typeof rawComponent & {
+        rrule?: { between?: (after: Date, before: Date, inc: boolean) => Date[] };
+      };
       if (component.type !== "VEVENT") continue;
       const summary = String(component.summary ?? "");
-      if (!config.sleepTitlePattern.test(summary)) continue;
       const start = component.start;
       const end = component.end;
       if (!start || !end) continue;
       const startMs = start.getTime();
       const endMs = end.getTime();
       if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
-      if (new Date(startMs).getUTCFullYear() < config.sleepMinYear) continue;
       const uid = String(component.uid ?? key);
+      const location = typeof component.location === "string" ? component.location : null;
+      const allDay = isAllDaySpan(start, end);
+      const rrule = component.rrule;
+      if (rrule && typeof rrule.between === "function") {
+        let occurrences: Date[] = [];
+        try {
+          occurrences = rrule.between(new Date(horizonStart), new Date(horizonEnd), true);
+        } catch {
+          occurrences = [];
+        }
+        const excluded = new Set<string>(
+          component.exdate ? Object.keys(component.exdate as Record<string, unknown>) : [],
+        );
+        const duration = endMs - startMs;
+        for (const occurrence of occurrences) {
+          if (excluded.has(occurrence.toISOString().slice(0, 10))) continue;
+          const occurrenceStart = occurrence.getTime();
+          calendarEvents.push({
+            uid: `${uid}#${occurrenceStart}`,
+            summary,
+            startMs: occurrenceStart,
+            endMs: occurrenceStart + duration,
+            allDay,
+            location,
+          });
+        }
+      } else {
+        calendarEvents.push({ uid, summary, startMs, endMs, allDay, location });
+      }
+      if (!config.sleepTitlePattern.test(summary)) continue;
+      if (new Date(startMs).getUTCFullYear() < config.sleepMinYear) continue;
       const hours = (endMs - startMs) / 3_600_000;
       const existing = db.prepare("SELECT start_ms, end_ms, kind FROM sleep WHERE uid = ?").get(uid) as
         | { start_ms: number; end_ms: number; kind: string }
@@ -528,6 +581,7 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
       written += 1;
     }
   }
+  replaceCalendarEvents(db, calendarEvents);
   reconcileCalendar(db);
   return written;
 }
