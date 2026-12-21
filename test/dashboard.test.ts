@@ -66,5 +66,25 @@ test("dayData builds activity tracks, confidence, sleep and calendar", () => {
   const html = renderDashboard(db);
   assert.ok(html.includes("Sleep Monitor"));
   assert.ok(html.includes("/api/day"));
+  assert.ok(html.includes('data-date="2026-12-15"'));
+  db.close();
+});
+
+test("dayData includes cross-day calendar events only on days they overlap", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleep-dashboard-"));
+  const db = openDb(path.join(dir, "sleep.db"));
+  const day15 = dayRange("2026-12-15", config.timeZone);
+  const day16 = dayRange("2026-12-16", config.timeZone);
+  const day17 = dayRange("2026-12-17", config.timeZone);
+  const hour = 3_600_000;
+  replaceCalendarEvents(db, [
+    { uid: "trip", summary: "Trip", startMs: day15.from, endMs: day17.from, allDay: true },
+    { uid: "night", summary: "Night", startMs: day16.from - hour, endMs: day16.from + 7 * hour },
+    { uid: "prev", summary: "Ends at midnight", startMs: day15.from - 2 * hour, endMs: day15.from },
+    { uid: "next", summary: "Starts at midnight", startMs: day16.from, endMs: day16.from + 2 * hour },
+  ]);
+  assert.deepEqual(dayData(db, "2026-12-15").calendar.map((row) => row.uid), ["trip", "night"]);
+  assert.deepEqual(dayData(db, "2026-12-16").calendar.map((row) => row.uid), ["trip", "night", "next"]);
+  assert.deepEqual(dayData(db, "2026-12-17").calendar.map((row) => row.uid), []);
   db.close();
 });

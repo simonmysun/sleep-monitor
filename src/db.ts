@@ -300,7 +300,7 @@ export function replaceCalendarEvents(db: Db, events: CalendarEventInput[]): voi
 export function calendarEventsBetween(db: Db, startMs: number, endMs: number): CalendarEventRow[] {
   return db
     .prepare(
-      "SELECT uid, summary, start_ms, end_ms, all_day, location FROM calendar_event WHERE end_ms >= ? AND start_ms <= ? ORDER BY start_ms ASC",
+      "SELECT uid, summary, start_ms, end_ms, all_day, location FROM calendar_event WHERE end_ms > ? AND start_ms < ? ORDER BY start_ms ASC",
     )
     .all(startMs, endMs) as unknown as CalendarEventRow[];
 }

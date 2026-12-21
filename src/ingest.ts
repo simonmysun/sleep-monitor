@@ -17,6 +17,7 @@ import {
   type Db,
 } from "./db.ts";
 import type { BucketMeta, RawEvent } from "./types.ts";
+import { localDateTimeToMs, localDay, parseLocalDate } from "./util.ts";
 
 const ACTIVITY_TYPES = new Set([
   "currentwindow",
@@ -501,6 +502,97 @@ function isAllDaySpan(start: Date, end: Date): boolean {
   return start.getTime() % DAY_MS === end.getTime() % DAY_MS;
 }
 
+const ICS_DATETIME_PROPS = new Set(["DTSTART", "DTEND", "EXDATE", "RECURRENCE-ID"]);
+
+function parseIcsParams(text: string): Record<string, string> {
+  const params: Record<string, string> = {};
+  for (const part of text.split(/;(?=(?:[^"]*"[^"]*")*[^"]*$)/)) {
+    const index = part.indexOf("=");
+    if (index === -1) continue;
+    const key = part.slice(0, index).trim().toUpperCase();
+    const value = part.slice(index + 1).trim().replace(/^"(.*)"$/, "$1");
+    params[key] = value;
+  }
+  return params;
+}
+
+function resolveIcsZone(tzid: string | undefined, fallback: string): string {
+  if (!tzid) return fallback;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tzid });
+    return tzid;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatUtcStamp(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+}
+
+function normalizeIcsDateValue(
+  raw: string,
+  params: Record<string, string>,
+  defaultTimeZone: string,
+): string {
+  const value = raw.trim();
+  if (value === "") return raw;
+  const isDateOnly = params.VALUE?.toUpperCase() === "DATE" || /^\d{8}$/.test(value);
+  if (isDateOnly) {
+    const match = /^(\d{4})(\d{2})(\d{2})$/.exec(value);
+    return match ? `${match[1]}${match[2]}${match[3]}T000000Z` : raw;
+  }
+  if (/[zZ]$/.test(value)) return `${value.slice(0, -1)}Z`;
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?$/.exec(value);
+  if (!match) return raw;
+  const zone = resolveIcsZone(params.TZID, defaultTimeZone);
+  const ms = localDateTimeToMs(
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6] ?? "0"),
+    zone,
+  );
+  return formatUtcStamp(ms);
+}
+
+function normalizeIcsLine(line: string, defaultTimeZone: string): string {
+  const colon = line.indexOf(":");
+  if (colon === -1) return line;
+  const head = line.slice(0, colon);
+  const parts = head.split(/;(?=(?:[^"]*"[^"]*")*[^"]*$)/);
+  const name = parts[0].trim();
+  if (!ICS_DATETIME_PROPS.has(name.toUpperCase())) return line;
+  const params = parseIcsParams(parts.slice(1).join(";"));
+  const value = line.slice(colon + 1);
+  const values = name.toUpperCase() === "EXDATE" ? value.split(",") : [value];
+  const converted = values.map((item) => normalizeIcsDateValue(item, params, defaultTimeZone));
+  return `${name}:${converted.join(",")}`;
+}
+
+export function normalizeIcs(text: string, defaultTimeZone: string): string {
+  const unfolded: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    if (/^[ \t]/.test(raw) && unfolded.length > 0) {
+      unfolded[unfolded.length - 1] += raw.slice(1);
+    } else {
+      unfolded.push(raw);
+    }
+  }
+  return unfolded.map((line) => normalizeIcsLine(line, defaultTimeZone)).join("\r\n");
+}
+
+function utcDateKey(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function addDaysToDateKey(dateKey: string, days: number): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
+}
+
 export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
   let written = 0;
   const calendarEvents: CalendarEventInput[] = [];
@@ -509,7 +601,7 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
   const horizonEnd = now + 365 * DAY_MS;
   for (const source of sources) {
     const text = await readIcs(source);
-    const parsed = ical.parseICS(text);
+    const parsed = ical.parseICS(normalizeIcs(text, config.timeZone));
     for (const [key, rawComponent] of Object.entries(parsed)) {
       const component = rawComponent as typeof rawComponent & {
         rrule?: { between?: (after: Date, before: Date, inc: boolean) => Date[] };
@@ -519,12 +611,15 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
       const start = component.start;
       const end = component.end;
       if (!start || !end) continue;
-      const startMs = start.getTime();
-      const endMs = end.getTime();
-      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
+      const rawStartMs = start.getTime();
+      const rawEndMs = end.getTime();
+      if (!Number.isFinite(rawStartMs) || !Number.isFinite(rawEndMs) || rawEndMs <= rawStartMs) continue;
       const uid = String(component.uid ?? key);
       const location = typeof component.location === "string" ? component.location : null;
       const allDay = isAllDaySpan(start, end);
+      const allDayDays = allDay ? Math.round((rawEndMs - rawStartMs) / DAY_MS) : 0;
+      const startMs = allDay ? parseLocalDate(utcDateKey(rawStartMs), config.timeZone) : rawStartMs;
+      const endMs = allDay ? parseLocalDate(utcDateKey(rawEndMs), config.timeZone) : rawEndMs;
       const rrule = component.rrule;
       if (rrule && typeof rrule.between === "function") {
         let occurrences: Date[] = [];
@@ -536,15 +631,22 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
         const excluded = new Set<string>(
           component.exdate ? Object.keys(component.exdate as Record<string, unknown>) : [],
         );
-        const duration = endMs - startMs;
+        const duration = rawEndMs - rawStartMs;
         for (const occurrence of occurrences) {
-          if (excluded.has(occurrence.toISOString().slice(0, 10))) continue;
+          const occurrenceKey = occurrence.toISOString().slice(0, 10);
+          if (excluded.has(occurrenceKey)) continue;
           const occurrenceStart = occurrence.getTime();
+          const occurrenceStartMs = allDay
+            ? parseLocalDate(occurrenceKey, config.timeZone)
+            : occurrenceStart;
+          const occurrenceEndMs = allDay
+            ? parseLocalDate(addDaysToDateKey(occurrenceKey, allDayDays), config.timeZone)
+            : occurrenceStart + duration;
           calendarEvents.push({
             uid: `${uid}#${occurrenceStart}`,
             summary,
-            startMs: occurrenceStart,
-            endMs: occurrenceStart + duration,
+            startMs: occurrenceStartMs,
+            endMs: occurrenceEndMs,
             allDay,
             location,
           });
@@ -553,7 +655,7 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
         calendarEvents.push({ uid, summary, startMs, endMs, allDay, location });
       }
       if (!config.sleepTitlePattern.test(summary)) continue;
-      if (new Date(startMs).getUTCFullYear() < config.sleepMinYear) continue;
+      if (Number(localDay(startMs, config.timeZone).slice(0, 4)) < config.sleepMinYear) continue;
       const hours = (endMs - startMs) / 3_600_000;
       const existing = db.prepare("SELECT start_ms, end_ms, kind FROM sleep WHERE uid = ?").get(uid) as
         | { start_ms: number; end_ms: number; kind: string }

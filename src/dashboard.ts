@@ -246,7 +246,7 @@ export function renderDashboard(db: DatabaseSync): string {
             `<a class="no" href="${decisionLink(row, "ignore")}">忽略</a> ` +
             `<a href="${escapeHtml(calendarLink(row))}" target="_blank" rel="noopener">+gcal</a>`
           : "";
-      return `<tr class="pending-row" data-start="${row.start_ms}" data-end="${row.end_ms}">
+      return `<tr class="pending-row" data-start="${row.start_ms}" data-end="${row.end_ms}" data-date="${localDay(row.start_ms, config.timeZone)}">
         <td>${escapeHtml(time(row.start_ms))}</td>
         <td>${escapeHtml(time(row.end_ms))}</td>
         <td>${durationHours(row)}</td>
@@ -293,6 +293,7 @@ export function renderDashboard(db: DatabaseSync): string {
   .range { position: absolute; top: 0; bottom: 0; background: rgba(217, 119, 6, 0.14); border-left: 1px dashed #d97706; border-right: 1px dashed #d97706; pointer-events: none; }
   .pending-row { cursor: pointer; }
   .pending-row:hover { background: #fff7ed; }
+  .pending-row.active { background: #ffedd5; }
   .unlock { position: absolute; top: 5px; bottom: 5px; width: 2px; background: #f97316; border-radius: 1px; }
   .conf { width: 100%; height: 44px; display: block; }
   .sleeps { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -339,6 +340,7 @@ export function renderDashboard(db: DatabaseSync): string {
     return PALETTE[(h >>> 0) % PALETTE.length];
   }
   var clockFmt = new Intl.DateTimeFormat("zh-CN", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false });
+  var dayFmt = new Intl.DateTimeFormat("zh-CN", { timeZone: TZ, month: "2-digit", day: "2-digit" });
   function hm(ms) { return clockFmt.format(new Date(ms)); }
   function fmtRange(s, e) { return hm(s) + " – " + hm(e) + "（" + ((e - s) / 60000).toFixed(0) + " 分钟）"; }
 
@@ -370,30 +372,39 @@ export function renderDashboard(db: DatabaseSync): string {
   var CAL_ROW_HEIGHT = 48;
 
   function renderCalendar(data) {
-    var sorted = data.calendar.slice().sort(function (a, b) { return a.s - b.s || a.e - b.e; });
+    var visible = data.calendar
+      .map(function (ev) {
+        return { ev: ev, s: Math.max(ev.s, data.from), e: Math.min(ev.e, data.to) };
+      })
+      .filter(function (item) { return item.e > item.s; })
+      .sort(function (a, b) { return a.s - b.s || a.e - b.e; });
     var lanes = [];
-    sorted.forEach(function (ev) {
+    visible.forEach(function (item) {
       var placed = false;
       for (var i = 0; i < lanes.length; i++) {
-        if (lanes[i] <= ev.s) { lanes[i] = ev.e; ev.lane = i; placed = true; break; }
+        if (lanes[i] <= item.s) { lanes[i] = item.e; item.lane = i; placed = true; break; }
       }
-      if (!placed) { ev.lane = lanes.length; lanes.push(ev.e); }
+      if (!placed) { item.lane = lanes.length; lanes.push(item.e); }
     });
     var row = makeRow(timeline, "日历");
     row.style.height = CAL_ROW_HEIGHT + "px";
     addGrid(row, data);
     var laneHeight = Math.min(22, (CAL_ROW_HEIGHT - 4) / Math.max(1, lanes.length));
-    sorted.forEach(function (ev) {
+    visible.forEach(function (item) {
+      var ev = item.ev;
       var el = document.createElement("div");
       el.className = "seg cal";
-      el.style.left = pct(Math.max(ev.s, data.from), data) + "%";
-      el.style.width = Math.max(0.5, pct(Math.min(ev.e, data.to), data) - pct(Math.max(ev.s, data.from), data)) + "%";
-      el.style.top = (ev.lane * laneHeight + 2) + "px";
+      el.style.left = pct(item.s, data) + "%";
+      el.style.width = Math.max(0.5, pct(item.e, data) - pct(item.s, data)) + "%";
+      el.style.top = (item.lane * laneHeight + 2) + "px";
       el.style.bottom = "auto";
       el.style.height = Math.max(8, laneHeight - 4) + "px";
       el.style.lineHeight = Math.max(8, laneHeight - 4) + "px";
       el.textContent = ev.summary;
-      el.title = ev.summary + "\\n" + fmtRange(ev.s, ev.e);
+      var range = ev.allDay
+        ? dayFmt.format(new Date(ev.s)) + " – " + dayFmt.format(new Date(ev.e - 1)) + "（全天）"
+        : fmtRange(ev.s, ev.e);
+      el.title = ev.summary + "\\n" + range;
       row.appendChild(el);
     });
   }
@@ -488,9 +499,15 @@ export function renderDashboard(db: DatabaseSync): string {
   var state = null;
   var dayCache = {};
   var preview = null;
+  var pinned = null;
 
   function dateOfMs(ms) {
     return new Intl.DateTimeFormat("sv-SE", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+  }
+
+  function setPreviewFromRow(tr) {
+    preview = { s: Number(tr.dataset.start), e: Number(tr.dataset.end) };
+    return tr.dataset.date || dateOfMs(preview.s);
   }
 
   function clearPreview() {
@@ -524,8 +541,7 @@ export function renderDashboard(db: DatabaseSync): string {
   }
 
   function previewRow(tr) {
-    preview = { s: Number(tr.dataset.start), e: Number(tr.dataset.end) };
-    var day = dateOfMs(preview.s);
+    var day = setPreviewFromRow(tr);
     if (!state || state.date !== day) load(day);
     else applyPreview();
   }
@@ -533,11 +549,25 @@ export function renderDashboard(db: DatabaseSync): string {
   function attachPendingRows() {
     document.querySelectorAll("#pending tr[data-start]").forEach(function (tr) {
       tr.addEventListener("mouseenter", function () { previewRow(tr); });
-      tr.addEventListener("mouseleave", function () { preview = null; clearPreview(); });
+      tr.addEventListener("mouseleave", function () {
+        if (pinned) {
+          setPreviewFromRow(pinned);
+          applyPreview();
+        } else {
+          preview = null;
+          clearPreview();
+        }
+      });
       tr.addEventListener("click", function (ev) {
         if (ev.target && ev.target.closest && ev.target.closest("a")) return;
-        preview = { s: Number(tr.dataset.start), e: Number(tr.dataset.end) };
-        load(dateOfMs(preview.s)).then(applyPreview);
+        pinned = tr;
+        document.querySelectorAll(".pending-row.active").forEach(function (row) { row.classList.remove("active"); });
+        tr.classList.add("active");
+        var day = setPreviewFromRow(tr);
+        load(day).then(function () {
+          if (state && state.date === day) applyPreview();
+          timeline.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
       });
     });
   }
