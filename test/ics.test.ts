@@ -150,3 +150,32 @@ test("ingestIcs expands recurring all-day events across DST and honors EXDATE", 
   }
   db.close();
 });
+
+test("ingestIcs replaces a locally confirmed candidate once the calendar has it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleep-ics-"));
+  const db = openDb(path.join(dir, "sleep.db"));
+  const startMs = Date.parse("2026-12-11T04:37:00Z");
+  const endMs = Date.parse("2026-12-11T07:35:00Z");
+  upsertSleep(db, {
+    startMs,
+    endMs,
+    kind: "night",
+    source: "inferred",
+    state: "confirmed",
+    key: "cand:2",
+    score: 0.9,
+  });
+  const file = writeIcs(dir, [
+    { uid: "event-3@google.com", start: "20261211T043700Z", end: "20261211T073500Z", summary: "Slept" },
+  ]);
+  assert.equal(await ingestIcs(db, [file]), 1);
+  const rows = db.prepare("SELECT source, state FROM sleep ORDER BY id").all() as {
+    source: string;
+    state: string;
+  }[];
+  assert.deepEqual(
+    rows.map((row) => `${row.source}/${row.state}`),
+    ["calendar/confirmed"],
+  );
+  db.close();
+});

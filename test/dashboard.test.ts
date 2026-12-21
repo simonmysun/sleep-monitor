@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { config } from "../src/config.ts";
 import { dayData, dayRange, renderDashboard } from "../src/dashboard.ts";
-import { insertEvents, openDb, replaceCalendarEvents, upsertSleep } from "../src/db.ts";
+import { insertEvents, openDb, replaceCalendarEvents, setSleepState, upsertSleep } from "../src/db.ts";
 
 test("dayData builds activity tracks, confidence, sleep and calendar", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleep-dashboard-"));
@@ -86,5 +86,37 @@ test("dayData includes cross-day calendar events only on days they overlap", () 
   assert.deepEqual(dayData(db, "2026-12-15").calendar.map((row) => row.uid), ["trip", "night"]);
   assert.deepEqual(dayData(db, "2026-12-16").calendar.map((row) => row.uid), ["trip", "night", "next"]);
   assert.deepEqual(dayData(db, "2026-12-17").calendar.map((row) => row.uid), []);
+  db.close();
+});
+
+test("renderDashboard keeps locally confirmed rows in the pending list until the calendar has them", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleep-dashboard-"));
+  const db = openDb(path.join(dir, "sleep.db"));
+  const { from } = dayRange("2026-12-15", config.timeZone);
+  const hour = 3_600_000;
+  upsertSleep(db, {
+    startMs: from + 4 * hour,
+    endMs: from + 6 * hour,
+    kind: "night",
+    source: "inferred",
+    state: "pending",
+    key: "cand:local",
+    score: 0.8,
+  });
+  const localId = (db.prepare("SELECT id FROM sleep WHERE key = 'cand:local'").get() as { id: number }).id;
+  setSleepState(db, localId, "confirmed");
+  upsertSleep(db, {
+    startMs: from + 8 * hour,
+    endMs: from + 10 * hour,
+    kind: "night",
+    source: "calendar",
+    state: "confirmed",
+    uid: "cal-1",
+    key: "cal:cal-1",
+  });
+  const html = renderDashboard(db);
+  assert.equal((html.match(/class="pending-row"/g) ?? []).length, 1);
+  assert.ok(html.includes('data-start="' + (from + 4 * hour) + '"'));
+  assert.ok(html.includes("已记录，等待日历"));
   db.close();
 });

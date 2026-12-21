@@ -224,7 +224,9 @@ function decisionLink(row: SleepRow, action: "confirm" | "ignore"): string {
 export function renderDashboard(db: DatabaseSync): string {
   const today = localDay(Date.now(), config.timeZone);
   const pendingRows = db
-    .prepare("SELECT * FROM sleep WHERE state = 'pending' ORDER BY start_ms DESC")
+    .prepare(
+      "SELECT * FROM sleep WHERE state = 'pending' OR (state = 'confirmed' AND source != 'calendar') ORDER BY start_ms DESC",
+    )
     .all() as unknown as SleepRow[];
   const pendingHtml = pendingRows
     .map((row) => {
@@ -245,7 +247,8 @@ export function renderDashboard(db: DatabaseSync): string {
           ? `<a class="ok" href="${decisionLink(row, "confirm")}">记录</a> ` +
             `<a class="no" href="${decisionLink(row, "ignore")}">忽略</a> ` +
             `<a href="${escapeHtml(calendarLink(row))}" target="_blank" rel="noopener">+gcal</a>`
-          : "";
+          : `<span class="muted">已记录，等待日历</span> ` +
+            `<a href="${escapeHtml(calendarLink(row))}" target="_blank" rel="noopener">+gcal</a>`;
       return `<tr class="pending-row" data-start="${row.start_ms}" data-end="${row.end_ms}" data-date="${localDay(row.start_ms, config.timeZone)}">
         <td>${escapeHtml(time(row.start_ms))}</td>
         <td>${escapeHtml(time(row.end_ms))}</td>
