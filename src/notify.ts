@@ -140,7 +140,8 @@ export function renderEmail(plan: NotifyPlan): { subject: string; text: string; 
       : `睡眠候选 ${dayFormat.format(new Date(Math.min(...rows.map((row) => row.start_ms))))}–${dayFormat.format(
           new Date(Math.max(...rows.map((row) => row.start_ms))),
         )}（${total} 段）`;
-  const lines: string[] = [];
+  const dashboardUrl = config.baseUrl.replace(/\/+$/, "");
+  const lines: string[] = [`Dashboard: ${dashboardUrl}`];
   const blocks: string[] = [];
   const section = (title: string, rows: SleepRow[], hint: string) => {
     if (rows.length === 0) return;
@@ -174,7 +175,8 @@ export function renderEmail(plan: NotifyPlan): { subject: string; text: string; 
   };
   section("很可能是睡眠", plan.strong, "手机和电脑长时间都没有活动。");
   section("可能是睡眠", plan.digest, "证据较弱，加入日历前请核对时间。");
-  const html = `<div style="font-family:system-ui,sans-serif;max-width:680px">${blocks.join("")}</div>`;
+  const dashboardLink = `<p style="margin:0 0 14px"><a href="${escapeHtml(dashboardUrl)}" style="color:#1a73e8">打开 Sleep Monitor 仪表盘：${escapeHtml(dashboardUrl)}</a></p>`;
+  const html = `<div style="font-family:system-ui,sans-serif;max-width:680px">${dashboardLink}${blocks.join("")}</div>`;
   return { subject, text: lines.join("\n").trim(), html };
 }
 
