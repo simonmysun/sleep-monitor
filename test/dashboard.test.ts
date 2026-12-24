@@ -123,3 +123,28 @@ test("renderDashboard keeps locally confirmed rows in the pending list until the
   assert.ok(html.includes("已记录，等待日历"));
   db.close();
 });
+
+test("dayData keeps only the active phone confidence entity", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleep-dashboard-"));
+  const db = openDb(path.join(dir, "sleep.db"));
+  const date = "2026-12-15";
+  const { from } = dayRange(date, config.timeZone);
+  const hour = 3_600_000;
+  insertEvents(db, [
+    { device: "ha", bucket: "sleep_confidence", type: "sleep_confidence", startMs: from + 3 * hour, endMs: from + 3 * hour, app: "sensor.old", title: null, value: 76 },
+    { device: "ha", bucket: "sleep_confidence_hourly", type: "sleep_confidence_hourly", startMs: from + 4 * hour, endMs: from + 4 * hour, app: "sensor.old", title: null, value: 76 },
+    { device: "ha", bucket: "sleep_confidence", type: "sleep_confidence", startMs: from + 5 * hour, endMs: from + 5 * hour, app: "sensor.new", title: null, value: 80 },
+    { device: "ha", bucket: "sleep_confidence_hourly", type: "sleep_confidence_hourly", startMs: from + 4 * hour, endMs: from + 4 * hour, app: "sensor.new", title: null, value: 60 },
+  ]);
+  const data = dayData(db, date);
+  assert.deepEqual(data.confidence.fine, [[from + 5 * hour, 80]]);
+  assert.deepEqual(data.confidence.hourly, [[from + 4 * hour, 60]]);
+
+  const oldDate = "2025-12-15";
+  const oldFrom = dayRange(oldDate, config.timeZone).from;
+  insertEvents(db, [
+    { device: "ha", bucket: "sleep_confidence_hourly", type: "sleep_confidence_hourly", startMs: oldFrom + 4 * hour, endMs: oldFrom + 4 * hour, app: "sensor.old", title: null, value: 55 },
+  ]);
+  assert.deepEqual(dayData(db, oldDate).confidence.hourly, [[oldFrom + 4 * hour, 55]]);
+  db.close();
+});

@@ -8,6 +8,7 @@ import {
 } from "./db.ts";
 import { localDay, parseLocalDate, sign } from "./util.ts";
 import { calendarLink } from "./notify.ts";
+import { confidenceEntityForRange } from "./pipeline.ts";
 import { readJobStatuses, type JobName } from "./jobs.ts";
 import type { RawEvent, SleepRow } from "./types.ts";
 
@@ -155,11 +156,20 @@ export function dayData(db: DatabaseSync, date: string): DayData {
     ),
   ].sort((a, b) => a - b);
 
-  const confidenceRows = db
-    .prepare(
-      "SELECT type, value, start_ms AS time FROM event WHERE type IN ('sleep_confidence','sleep_confidence_hourly') AND start_ms >= ? AND start_ms < ? AND value IS NOT NULL ORDER BY start_ms ASC",
-    )
-    .all(from, to) as { type: string; value: number; time: number }[];
+  const confidenceEntity = confidenceEntityForRange(db, from, to);
+  const confidenceRows = (
+    confidenceEntity
+      ? db
+          .prepare(
+            "SELECT type, value, start_ms AS time FROM event WHERE type IN ('sleep_confidence','sleep_confidence_hourly') AND app = ? AND start_ms >= ? AND start_ms < ? AND value IS NOT NULL ORDER BY start_ms ASC",
+          )
+          .all(confidenceEntity, from, to)
+      : db
+          .prepare(
+            "SELECT type, value, start_ms AS time FROM event WHERE type IN ('sleep_confidence','sleep_confidence_hourly') AND start_ms >= ? AND start_ms < ? AND value IS NOT NULL ORDER BY start_ms ASC",
+          )
+          .all(from, to)
+  ) as { type: string; value: number; time: number }[];
   const fine: [number, number][] = [];
   const hourly: [number, number][] = [];
   for (const row of confidenceRows) {

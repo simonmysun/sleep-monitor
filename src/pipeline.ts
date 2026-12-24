@@ -60,17 +60,63 @@ export function phoneEventTimes(
   return rows.filter((row) => devices.has(row.device)).map((row) => row.time).sort((a, b) => a - b);
 }
 
+export function activeConfidenceEntity(db: DatabaseSync): string | null {
+  const fine = db
+    .prepare(
+      "SELECT app FROM event WHERE type = 'sleep_confidence' AND app IS NOT NULL AND app != '' ORDER BY start_ms DESC LIMIT 1",
+    )
+    .get() as { app: string } | undefined;
+  if (fine) return fine.app;
+  const hourly = db
+    .prepare(
+      "SELECT app FROM event WHERE type = 'sleep_confidence_hourly' AND app IS NOT NULL AND app != '' ORDER BY start_ms DESC LIMIT 1",
+    )
+    .get() as { app: string } | undefined;
+  return hourly?.app ?? null;
+}
+
+export function confidenceEntityForRange(
+  db: DatabaseSync,
+  startMs: number,
+  endMs: number,
+): string | null {
+  const active = activeConfidenceEntity(db);
+  if (active) {
+    const hasActive = db
+      .prepare(
+        "SELECT 1 AS ok FROM event WHERE type IN ('sleep_confidence','sleep_confidence_hourly') AND app = ? AND start_ms BETWEEN ? AND ? LIMIT 1",
+      )
+      .get(active, startMs, endMs) as { ok: number } | undefined;
+    if (hasActive) return active;
+  }
+  const fallback = db
+    .prepare(
+      "SELECT app FROM event WHERE type IN ('sleep_confidence','sleep_confidence_hourly') AND app IS NOT NULL AND app != '' AND start_ms BETWEEN ? AND ? ORDER BY start_ms DESC LIMIT 1",
+    )
+    .get(startMs, endMs) as { app: string } | undefined;
+  return fallback?.app ?? active;
+}
+
 export function confidenceSamples(
   db: DatabaseSync,
   startMs: number,
   endMs: number,
   type = "sleep_confidence",
+  entity: string | null = confidenceEntityForRange(db, startMs, endMs),
 ): { time: number; value: number }[] {
-  const rows = db
-    .prepare(
-      `SELECT start_ms AS time, value FROM event WHERE type = ? AND start_ms BETWEEN ? AND ? ORDER BY start_ms ASC`,
-    )
-    .all(type, startMs, endMs) as { time: number; value: number }[];
+  const rows = (
+    entity
+      ? db
+          .prepare(
+            "SELECT start_ms AS time, value FROM event WHERE type = ? AND app = ? AND start_ms BETWEEN ? AND ? ORDER BY start_ms ASC",
+          )
+          .all(type, entity, startMs, endMs)
+      : db
+          .prepare(
+            "SELECT start_ms AS time, value FROM event WHERE type = ? AND start_ms BETWEEN ? AND ? ORDER BY start_ms ASC",
+          )
+          .all(type, startMs, endMs)
+  ) as { time: number; value: number }[];
   return rows.filter((row) => Number.isFinite(row.value));
 }
 
