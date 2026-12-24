@@ -461,7 +461,10 @@ export async function ingestExports(db: Db, dirs: string[]): Promise<number> {
 
 async function readIcs(source: string): Promise<string> {
   if (/^https?:\/\//i.test(source)) {
-    const response = await fetch(source, { signal: AbortSignal.timeout(30_000) });
+    const response = await fetch(source, {
+      headers: { accept: "text/calendar", "cache-control": "no-cache", pragma: "no-cache" },
+      signal: AbortSignal.timeout(30_000),
+    });
     if (!response.ok) throw new Error(`ICS fetch failed (${response.status}): ${source}`);
     return response.text();
   }
@@ -688,12 +691,26 @@ export async function ingestIcs(db: Db, sources: string[]): Promise<number> {
   return written;
 }
 
-export async function ingestAll(db: Db): Promise<Record<string, number>> {
-  const result: Record<string, number> = {};
-  result.awsync = await ingestAwsync(db, config.awsyncDirs);
-  result.awserver = await ingestAwServer(db, config.awserverDbs);
-  result.exports = await ingestExports(db, config.exportDirs);
-  result.ics = await ingestIcs(db, config.icsSources);
-  result.confidence = await ingestHaConfidence(db);
-  return result;
+export interface IngestResult {
+  counts: Record<string, number>;
+  errors: Record<string, string>;
+}
+
+export async function ingestAll(db: Db): Promise<IngestResult> {
+  const counts: Record<string, number> = {};
+  const errors: Record<string, string> = {};
+  const step = async (name: string, task: () => Promise<number>): Promise<void> => {
+    try {
+      counts[name] = await task();
+    } catch (error) {
+      errors[name] = error instanceof Error ? error.message : String(error);
+      console.error(new Date().toISOString(), "ingest", name, "failed", errors[name]);
+    }
+  };
+  await step("awsync", () => ingestAwsync(db, config.awsyncDirs));
+  await step("awserver", () => ingestAwServer(db, config.awserverDbs));
+  await step("exports", () => ingestExports(db, config.exportDirs));
+  await step("ics", () => ingestIcs(db, config.icsSources));
+  await step("confidence", () => ingestHaConfidence(db));
+  return { counts, errors };
 }

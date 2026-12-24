@@ -67,6 +67,9 @@ test("dayData builds activity tracks, confidence, sleep and calendar", () => {
   assert.ok(html.includes("Sleep Monitor"));
   assert.ok(html.includes("/api/day"));
   assert.ok(html.includes('data-date="2026-12-15"'));
+  assert.ok(html.includes('data-job="calendar"'));
+  assert.ok(html.includes("load(dateOfMs(Date.now()))"));
+  assert.ok(!html.includes("history.replaceState"));
   db.close();
 });
 

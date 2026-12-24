@@ -6,9 +6,9 @@ import { ingestAll } from "./ingest.ts";
 import { loadModel, thresholdsFor } from "./model.ts";
 import { notify } from "./notify.ts";
 import { runDetect } from "./pipeline.ts";
+import { runTrainJob } from "./jobs.ts";
 import { startScheduler } from "./schedule.ts";
 import { startServer } from "./server.ts";
-import { train } from "./train.ts";
 import { parseLocalDate } from "./util.ts";
 
 const command = process.argv[2] ?? "help";
@@ -25,11 +25,14 @@ async function main(): Promise<void> {
     const db = openDb(config.dbPath);
     const result = await ingestAll(db);
     db.close();
-    console.log("ingested", result);
+    console.log("ingested", result.counts);
+    if (Object.keys(result.errors).length > 0) console.error("ingest errors", result.errors);
     return;
   }
   if (command === "train") {
-    train();
+    const db = openDb(config.dbPath);
+    await runTrainJob(db);
+    db.close();
     return;
   }
   if (command === "detect") {
@@ -40,6 +43,8 @@ async function main(): Promise<void> {
     console.log("detect", {
       scanned: result.scanned,
       inserted: result.inserted,
+      updated: result.updated,
+      removed: result.removed,
       skipped: result.skipped,
       filtered: result.filtered,
     });
@@ -62,10 +67,13 @@ async function main(): Promise<void> {
         : await notify(db, Date.now(), thresholdsFor(model));
     db.close();
     console.log("tick", {
-      ingested,
+      ingested: ingested.counts,
+      ingestErrors: ingested.errors,
       detected: {
         scanned: detected.scanned,
         inserted: detected.inserted,
+        updated: detected.updated,
+        removed: detected.removed,
         skipped: detected.skipped,
         filtered: detected.filtered,
         vetoed: detected.vetoed,
@@ -82,7 +90,8 @@ async function main(): Promise<void> {
     deleteMeta(db, "export:%");
     const result = await ingestAll(db);
     db.close();
-    console.log("reingested", result);
+    console.log("reingested", result.counts);
+    if (Object.keys(result.errors).length > 0) console.error("ingest errors", result.errors);
     return;
   }
   if (command === "export") {

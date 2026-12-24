@@ -8,6 +8,7 @@ import {
 } from "./db.ts";
 import { localDay, parseLocalDate, sign } from "./util.ts";
 import { calendarLink } from "./notify.ts";
+import { readJobStatuses, type JobName } from "./jobs.ts";
 import type { RawEvent, SleepRow } from "./types.ts";
 
 export interface DaySegment {
@@ -221,8 +222,56 @@ function decisionLink(row: SleepRow, action: "confirm" | "ignore"): string {
   return `/decision/${row.id}/${action}?sig=${sign(`${row.id}:${action}`, config.secret)}`;
 }
 
+function formatStamp(ms: number): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: config.timeZone,
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+function renderJobStatuses(db: DatabaseSync): string {
+  const statuses = readJobStatuses(db);
+  const labels: Record<JobName, string> = {
+    calendar: "日历同步",
+    detect: "推断",
+    tick: "完整同步",
+    train: "重新训练",
+  };
+  const items = (["calendar", "detect", "tick", "train"] as JobName[])
+    .map((name) => {
+      const status = statuses[name];
+      if (!status) return `<span>${labels[name]}：尚未运行</span>`;
+      const suffix = status.ok ? "" : `（失败：${escapeHtml(status.error ?? "unknown")}）`;
+      return `<span>${labels[name]}：${escapeHtml(formatStamp(status.at))}${suffix}</span>`;
+    })
+    .join("");
+  const tickSchedule =
+    config.scheduleTickMinutes > 0
+      ? `每 ${config.scheduleTickMinutes} 分钟自动同步（抓取日历、重新推断、发送邮件）`
+      : "自动同步已关闭";
+  const trainSchedule =
+    config.scheduleTrainHours > 0
+      ? `每 ${config.scheduleTrainHours} 小时重新训练模型`
+      : "自动重训已关闭";
+  return (
+    `<div class="muted">调度：${tickSchedule}；${trainSchedule}</div>` +
+    `<div class="muted job-status">${items}</div>`
+  );
+}
+
 export function renderDashboard(db: DatabaseSync): string {
   const today = localDay(Date.now(), config.timeZone);
+  const jobStatusHtml = renderJobStatuses(db);
+  const runSignatures = {
+    calendar: sign("run:calendar", config.secret),
+    detect: sign("run:detect", config.secret),
+    tick: sign("run:tick", config.secret),
+  };
   const pendingRows = db
     .prepare(
       "SELECT * FROM sleep WHERE state = 'pending' OR (state = 'confirmed' AND source != 'calendar') ORDER BY start_ms DESC",
@@ -275,7 +324,10 @@ export function renderDashboard(db: DatabaseSync): string {
   h2 { font-size: 15px; margin: 0 0 10px; }
   button, input[type=date] { font-size: 14px; padding: 4px 10px; border: 1px solid #d0d7de; background: #fff; border-radius: 6px; cursor: pointer; }
   button:hover { background: #f3f4f6; }
+  button:disabled { opacity: 0.6; cursor: default; }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .muted { color: #6b7280; font-size: 12px; }
+  .job-status { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 6px; }
   main { padding: 18px 20px 40px; max-width: 1500px; margin: 0 auto; }
   .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; margin-bottom: 18px; }
   .timeline { position: relative; }
@@ -318,6 +370,16 @@ export function renderDashboard(db: DatabaseSync): string {
 </header>
 <main>
   <div class="card">
+    <h2>同步与推断</h2>
+    <div class="actions">
+      <button data-job="calendar">立即同步日历</button>
+      <button data-job="detect">重新推断</button>
+      <button data-job="tick">完整同步</button>
+      <span class="muted" id="job-msg"></span>
+    </div>
+    ${jobStatusHtml}
+  </div>
+  <div class="card">
     <h2>时间线</h2>
     <div class="timeline" id="timeline"></div>
     <div id="hint">把鼠标放在色块上可以看到应用和时长。</div>
@@ -334,6 +396,7 @@ export function renderDashboard(db: DatabaseSync): string {
 <script>
 (function () {
   var TZ = ${JSON.stringify(config.timeZone)};
+  var RUN_SIGS = ${JSON.stringify(runSignatures)};
   var dateInput = document.getElementById("date");
   var timeline = document.getElementById("timeline");
   var PALETTE = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac", "#8c6bb1", "#4daf4a", "#984ea3", "#ff7f00", "#a65628", "#f781bf"];
@@ -606,7 +669,6 @@ export function renderDashboard(db: DatabaseSync): string {
     if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return Promise.resolve();
     var seq = ++loadSeq;
     dateInput.value = date;
-    try { history.replaceState(null, "", "?date=" + date); } catch (e) {}
     if (dayCache[date]) { render(dayCache[date]); return Promise.resolve(); }
     return fetch("/api/day?date=" + encodeURIComponent(date))
       .then(function (r) { return r.json(); })
@@ -623,14 +685,41 @@ export function renderDashboard(db: DatabaseSync): string {
     load(d.toISOString().slice(0, 10));
   }
 
+  dateInput.value = dateOfMs(Date.now());
   document.getElementById("prev").addEventListener("click", function () { shiftDate(-1); });
   document.getElementById("next").addEventListener("click", function () { shiftDate(1); });
-  document.getElementById("todayBtn").addEventListener("click", function () { load(${JSON.stringify(today)}); });
+  document.getElementById("todayBtn").addEventListener("click", function () { load(dateOfMs(Date.now())); });
   dateInput.addEventListener("change", function () { load(dateInput.value); });
 
+  document.querySelectorAll("button[data-job]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var job = button.getAttribute("data-job");
+      var message = document.getElementById("job-msg");
+      button.disabled = true;
+      message.textContent = "正在运行：" + button.textContent + "…";
+      fetch("/api/run/" + encodeURIComponent(job) + "?sig=" + encodeURIComponent(RUN_SIGS[job]), { method: "POST" })
+        .then(function (response) {
+          return response.json().catch(function () { return {}; }).then(function (data) {
+            if (!response.ok || !data.ok) throw new Error(data.error || ("HTTP " + response.status));
+            return data;
+          });
+        })
+        .then(function (data) {
+          var errors = data.ingestErrors && Object.keys(data.ingestErrors).length > 0
+            ? "（部分失败：" + Object.keys(data.ingestErrors).join(", ") + "）"
+            : "";
+          message.textContent = "完成" + errors;
+          setTimeout(function () { location.reload(); }, 600);
+        })
+        .catch(function (error) {
+          message.textContent = "失败：" + error.message;
+          button.disabled = false;
+        });
+    });
+  });
+
   attachPendingRows();
-  var initial = new URLSearchParams(location.search).get("date") || dateInput.value;
-  load(initial);
+  load(dateOfMs(Date.now()));
 })();
 </script>
 </body>

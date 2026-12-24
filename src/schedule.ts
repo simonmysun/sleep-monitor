@@ -1,30 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { config } from "./config.ts";
-import { prunePending } from "./db.ts";
-import { ingestAll } from "./ingest.ts";
-import { loadModel, thresholdsFor } from "./model.ts";
-import { notify } from "./notify.ts";
-import { runDetect } from "./pipeline.ts";
-import { train } from "./train.ts";
-
-const MONTH_MS = 30 * 24 * 3_600_000;
-
-async function tick(db: DatabaseSync): Promise<void> {
-  const ingested = await ingestAll(db);
-  const model = loadModel();
-  prunePending(db, Date.now() - MONTH_MS);
-  const detected = runDetect(db, model);
-  const sent = await notify(db, Date.now(), thresholdsFor(model));
-  console.log(new Date().toISOString(), "tick", {
-    ingested,
-    scanned: detected.scanned,
-    inserted: detected.inserted,
-    skipped: detected.skipped,
-    filtered: detected.filtered,
-    vetoed: detected.vetoed,
-    mailed: sent.count,
-  });
-}
+import { runTickJob, runTrainJob } from "./jobs.ts";
 
 function guard(label: string, task: () => Promise<void> | void): void {
   Promise.resolve()
@@ -42,15 +18,30 @@ export function startScheduler(db: DatabaseSync): void {
     return;
   }
   if (tickMs > 0) {
-    guard("tick", () => tick(db));
-    setInterval(() => guard("tick", () => tick(db)), tickMs).unref();
+    const tick = async () => {
+      const result = await runTickJob(db);
+      console.log(new Date().toISOString(), "tick", {
+        ingested: result.ingested.counts,
+        ingestErrors: result.ingested.errors,
+        scanned: result.detected.scanned,
+        inserted: result.detected.inserted,
+        updated: result.detected.updated,
+        removed: result.detected.removed,
+        skipped: result.detected.skipped,
+        filtered: result.detected.filtered,
+        vetoed: result.detected.vetoed,
+        mailed: result.notified.count,
+      });
+    };
+    guard("tick", tick);
+    setInterval(() => guard("tick", tick), tickMs).unref();
     console.log(`scheduler: tick every ${config.scheduleTickMinutes} min`);
   }
   if (trainMs > 0) {
     setInterval(
       () =>
-        guard("train", () => {
-          const model = train();
+        guard("train", async () => {
+          const model = await runTrainJob(db);
           console.log(new Date().toISOString(), "retrained", model.metrics);
         }),
       trainMs,

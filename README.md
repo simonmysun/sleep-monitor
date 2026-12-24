@@ -215,13 +215,26 @@ With no SMTP configured, mail is printed to stdout — useful for testing.
 ## Scheduling
 
 `serve` schedules itself: a tick (ingest → detect → mail) every
-`SCHEDULE_TICK_MINUTES` and a retrain every `SCHEDULE_TRAIN_HOURS`. Nothing else
+`SCHEDULE_TICK_MINUTES` (default 30 min) and a retrain every
+`SCHEDULE_TRAIN_HOURS` (default 168 h). The tick includes fetching every
+`ICS_SOURCES` calendar, so the Google Calendar feed is polled on the same
+interval. One failing source is logged and recorded in the job status without
+preventing the remaining sources, detection and mail from running. Nothing else
 is needed in a container deployment.
 
-`tick` is idempotent: ingestion uses watermarks and `INSERT OR IGNORE`, detection
-skips candidates that overlap an existing record, and each candidate is emailed
-at most once. For a bare-metal install you can instead run `npm run tick` from
+`tick` is idempotent: ingestion uses watermarks and `INSERT OR IGNORE`, and each
+candidate is emailed at most once. Pending candidates are re-evaluated on every
+run: when phone ActivityWatch data arrives late, existing pending rows are
+re-scored (and moved/split) in place, or removed when the new activity vetoes
+the candidate. For a bare-metal install you can instead run `npm run tick` from
 cron; set both schedule values to 0 so `serve` stays passive.
+
+The dashboard has manual buttons for the same jobs: **立即同步日历** fetches only
+the ICS sources, **重新推断** runs detect + mail, and **完整同步** runs the full
+tick. It also shows the last run/failure time of each job and the configured
+schedule. From a shell the equivalents are `npm run ingest`, `npm run detect`
+and `npm run tick`. The dashboard always opens on today's local date; browsing
+with the arrows only changes the in-page date and is not persisted in the URL.
 
 ## Deployment
 
@@ -352,6 +365,9 @@ at the raw sensor before the recorder path existed.
 | `GET /decision/:id/confirm?sig=` | confirm a pending record (HMAC, from email) |
 | `GET /decision/:id/ignore?sig=` | mark as not sleep |
 | `GET /record/:id.ics` | download a confirmed record as an `.ics` event |
+| `POST /api/run/calendar?sig=` | fetch ICS sources now (signed action from dashboard) |
+| `POST /api/run/detect?sig=` | run detect + mail now |
+| `POST /api/run/tick?sig=` | run full ingest + detect + mail now |
 
 Links are signed with `SECRET`, so they work without a login but cannot be
 forged. Rotating `SECRET` invalidates old emails.
@@ -367,6 +383,7 @@ src/
   ingest-ha.ts  Home Assistant sleep confidence (recorder / REST)
   export.ts     ActivityWatch JSON export
   fatigue.ts    two-compartment fatigue model
+  jobs.ts       shared tick/calendar/detect/train runners, locking and status
   schedule.ts   in-process tick / retrain scheduler
   detect.ts     interval building, candidates, features
   pipeline.ts   scoring and detection runs

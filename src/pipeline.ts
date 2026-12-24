@@ -148,10 +148,24 @@ export function scoreRange(
 export interface DetectResult {
   scanned: number;
   inserted: number;
+  updated: number;
+  removed: number;
   skipped: number;
   filtered: number;
   vetoed: number;
   rows: { id: number; startMs: number; endMs: number; score: number; kind: string }[];
+}
+
+function overlapsEither(candidate: Candidate, row: SleepRow): boolean {
+  const overlap =
+    Math.min(candidate.endMs, row.end_ms) - Math.max(candidate.startMs, row.start_ms);
+  if (overlap <= 0) return false;
+  const candidateSpan = candidate.endMs - candidate.startMs;
+  const rowSpan = row.end_ms - row.start_ms;
+  // A candidate that mostly overlaps a recorded sleep, or that contains a
+  // recorded sleep (e.g. the user trimmed the calendar event to the actual
+  // hours), is the same episode and must not be proposed again.
+  return overlap / candidateSpan >= 0.5 || (rowSpan > 0 && overlap / rowSpan >= 0.5);
 }
 
 export function runDetect(
@@ -176,37 +190,115 @@ export function runDetect(
   const scanned = candidateScan(db, startMs, now);
   const limited = dropLongGaps(scanned.candidates, config.maxEpisodeHours);
   const scored = scoreRange(db, model, startMs, now, new Set(limited.kept.map((c) => c.key)));
-  const existing = sleepBetween(db, startMs - 24 * HOUR, now);
+  const allExisting = sleepBetween(db, startMs - 24 * HOUR, now);
+  const pendingRows = options.dryRun
+    ? []
+    : (db
+        .prepare(
+          "SELECT * FROM sleep WHERE source = 'inferred' AND state = 'pending' AND end_ms >= ? AND start_ms <= ?",
+        )
+        .all(startMs - 2 * HOUR, now + 2 * HOUR) as unknown as SleepRow[]);
+  const existing = options.dryRun
+    ? allExisting
+    : allExisting.filter((row) => !(row.source === "inferred" && row.state === "pending"));
   const minScore = options.minScore ?? (config.insertScore || thresholdsFor(model).insert);
+  const eligible = scored.filter(
+    (item) =>
+      item.score >= minScore && !existing.some((row) => overlapsEither(item.candidate, row)),
+  );
+  // Match each existing pending row to the new candidate that overlaps it most.
+  // When late phone activity splits a gap, the old row follows the larger piece
+  // and the smaller piece becomes a new pending row.
+  const pendingByCandidate = new Map<string, SleepRow>();
+  const matchedPending = new Set<number>();
+  if (!options.dryRun) {
+    for (const row of pendingRows) {
+      let best: ScoredCandidate | null = null;
+      let bestOverlap = 0;
+      for (const item of eligible) {
+        if (pendingByCandidate.has(item.candidate.key)) continue;
+        if (!overlapsEither(item.candidate, row)) continue;
+        const overlap =
+          Math.min(item.candidate.endMs, row.end_ms) -
+          Math.max(item.candidate.startMs, row.start_ms);
+        if (overlap > bestOverlap) {
+          best = item;
+          bestOverlap = overlap;
+        }
+      }
+      if (!best) continue;
+      pendingByCandidate.set(best.candidate.key, row);
+      matchedPending.add(row.id);
+    }
+  }
+  const updatePending = db.prepare(
+    "UPDATE sleep SET start_ms = ?, end_ms = ?, kind = ?, score = ?, features = ?, key = ? WHERE id = ?",
+  );
   const result: DetectResult = {
     scanned: scored.length,
     inserted: 0,
+    updated: 0,
+    removed: 0,
     skipped: 0,
     filtered: limited.dropped,
     vetoed: scanned.vetoed.length,
     rows: [],
   };
+  if (!options.dryRun) {
+    const removePending = db.prepare(
+      "DELETE FROM sleep WHERE id = ? AND source = 'inferred' AND state = 'pending'",
+    );
+    const parkKey = db.prepare("UPDATE sleep SET key = ? WHERE id = ?");
+    for (const row of pendingRows) {
+      if (matchedPending.has(row.id)) {
+        parkKey.run(`recalc:${row.id}`, row.id);
+      } else {
+        removePending.run(row.id);
+        result.removed += 1;
+      }
+    }
+  }
   for (const item of scored) {
     if (item.score < minScore) {
       result.filtered += 1;
       continue;
     }
-    const candidateSpan = item.candidate.endMs - item.candidate.startMs;
-    const covered = existing.some((row) => {
-      const overlap =
-        Math.min(item.candidate.endMs, row.end_ms) - Math.max(item.candidate.startMs, row.start_ms);
-      if (overlap <= 0) return false;
-      const rowSpan = row.end_ms - row.start_ms;
-      // A candidate that mostly overlaps a recorded sleep, or that contains a
-      // recorded sleep (e.g. the user trimmed the calendar event to the actual
-      // hours), is the same episode and must not be proposed again.
-      return overlap / candidateSpan >= 0.5 || (rowSpan > 0 && overlap / rowSpan >= 0.5);
-    });
-    if (covered) {
+    if (existing.some((row) => overlapsEither(item.candidate, row))) {
       result.skipped += 1;
       continue;
     }
     const kind = kindOf(item.candidate);
+    const features = JSON.stringify({
+      ...item.features.values,
+      lastApp: item.features.lastApp,
+      nextApp: item.candidate.nextEvent.app ?? "",
+    });
+    // Late-arriving phone events can change or split an existing pending
+    // candidate. Reuse that row and refresh its boundaries, score and
+    // features instead of treating it as already covered.
+    const pending = pendingByCandidate.get(item.candidate.key);
+    if (pending) {
+      if (!options.dryRun) {
+        updatePending.run(
+          item.candidate.startMs,
+          item.candidate.endMs,
+          kind,
+          item.score,
+          features,
+          `cand:${item.candidate.key}`,
+          pending.id,
+        );
+      }
+      result.updated += 1;
+      result.rows.push({
+        id: pending.id,
+        startMs: item.candidate.startMs,
+        endMs: item.candidate.endMs,
+        score: item.score,
+        kind,
+      });
+      continue;
+    }
     if (!options.dryRun) {
       upsertSleep(db, {
         startMs: item.candidate.startMs,
@@ -216,11 +308,7 @@ export function runDetect(
         state: "pending",
         key: `cand:${item.candidate.key}`,
         score: item.score,
-        features: JSON.stringify({
-          ...item.features.values,
-          lastApp: item.features.lastApp,
-          nextApp: item.candidate.nextEvent.app ?? "",
-        }),
+        features,
       });
     }
     result.inserted += 1;
